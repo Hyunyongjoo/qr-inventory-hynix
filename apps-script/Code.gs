@@ -16,8 +16,8 @@
 
 // SK하이닉스 사이트. js/app.js의 SITES와 같아야 한다.
 const SITES = ['이천', '청주', '용인'];
-// TODO(인터뷰): 자재 사진 폴더. 아래 ID는 삼성용 폴더이므로 하이닉스용 Drive 폴더를 만들어 ID를 바꿔야 한다.
-const MATERIAL_PHOTO_FOLDER_ID = '1bZBjpGMHNvBNgls0AaS0zdigURqXfZI0';
+// 자재 사진 폴더(하이닉스용 Drive 폴더). 삼성용 폴더와 분리되어 있다.
+const MATERIAL_PHOTO_FOLDER_ID = '1Fk6AYj4lcMvlyoOq8DLfZs6B7-Fp3zZf';
 // TODO(인터뷰): 사이트별 라인 목록은 임시값. 담당자 인터뷰 후 확정한다(js/app.js ZONES도 같이 바꿀 것).
 const ZONES = {
   '이천': ['M10', 'M14', 'M16'],

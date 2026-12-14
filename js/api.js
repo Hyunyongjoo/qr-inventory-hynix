@@ -2,7 +2,7 @@
 // 배포 후 발급받은 Apps Script 웹앱 URL을 아래에 붙여넣으세요.
 // 예: https://script.google.com/macros/s/AKfycbxxxxxxxxxxxxxxxx/exec
 // 하이닉스용 Apps Script 웹앱 배포 URL (삼성용 URL을 쓰면 안 됨).
-const API_BASE_URL = 'TODO_새_배포_URL';
+const API_BASE_URL = 'https://script.google.com/macros/s/AKfycbweO9MzOTgq-xS_NonE-5ehStX6balxIJ9cOIzsHZ2BybZqzgTJG3C06_102NX0dcaM/exec';
 
 // 삼성용 앱(qr_inv_*)과 localStorage가 섞이지 않도록 qr_hx_ 접두어.
 const PENDING_QUEUE_KEY = 'qr_hx_pending_queue';
