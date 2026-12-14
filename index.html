@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no, minimal-ui" />
+<!-- TODO(인터뷰): 앱 이름은 인터뷰 후 확정 (manifest.json name과 같이) -->
+<title>UNISEM CS 자재관리 (Hynix)</title>
+<meta name="theme-color" content="#0f172a" />
+<meta name="description" content="QR 스캔으로 자재 입고/출고/이동을 처리하는 재고 관리 PWA" />
+<link rel="manifest" href="manifest.json" />
+<link rel="icon" href="icons/unisem-icon-192.png" />
+<link rel="apple-touch-icon" href="icons/unisem-icon-192.png" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+
+<div id="app">
+
+  <header id="app-header" class="hidden">
+    <div class="header-title">
+      <strong>UNISEM CS 자재관리 (Hynix)</strong>
+      <span id="offline-badge" class="badge hidden">오프라인 대기 0건</span>
+    </div>
+    <div class="header-user">
+      <button id="site-badge" class="site-badge hidden"></button>
+      <span id="worker-name"></span>
+      <button id="hard-refresh-btn" class="btn-link" title="화면이 멈추거나 이상하면 눌러주세요">캐시 초기화</button>
+      <button id="logout-btn" class="btn-link">로그아웃</button>
+    </div>
+  </header>
+
+  <main id="view-container">
+
+    <!-- 로그인 -->
+    <section id="view-login" class="view">
+      <div class="login-card">
+        <h1>UNISEM CS 자재관리 (Hynix)</h1>
+        <p class="muted">사번을 입력하세요</p>
+        <div id="pin-display" class="pin-display">
+          <span class="pin-dot"></span><span class="pin-dot"></span>
+          <span class="pin-dot"></span><span class="pin-dot"></span>
+        </div>
+        <div id="login-error" class="error-text hidden"></div>
+        <div class="pin-pad">
+          <button class="pin-key" data-key="1">1</button>
+          <button class="pin-key" data-key="2">2</button>
+          <button class="pin-key" data-key="3">3</button>
+          <button class="pin-key" data-key="4">4</button>
+          <button class="pin-key" data-key="5">5</button>
+          <button class="pin-key" data-key="6">6</button>
+          <button class="pin-key" data-key="7">7</button>
+          <button class="pin-key" data-key="8">8</button>
+          <button class="pin-key" data-key="9">9</button>
+          <button class="pin-key pin-key-ghost" data-key="clear">지움</button>
+          <button class="pin-key" data-key="0">0</button>
+          <button class="pin-key pin-key-ghost" data-key="back">←</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 사이트 선택 (로그인 직후 첫 화면) -->
+    <section id="view-site" class="view hidden">
+      <div class="view-header"><h2>사이트를 선택하세요</h2></div>
+      <div class="site-grid">
+        <button class="site-btn" data-site="이천">이천</button>
+        <button class="site-btn" data-site="청주">청주</button>
+        <button class="site-btn" data-site="용인">용인</button>
+      </div>
+    </section>
+
+    <!-- 입고/출고 선택 -->
+    <section id="view-actions" class="view hidden">
+      <div class="view-header"><h2>무엇을 하시겠어요?</h2></div>
+      <div class="action-grid">
+        <button class="action-btn action-btn-purchase" id="action-purchase-btn">
+          <span class="action-icon">🛒</span>
+          <span class="action-label">구매</span>
+        </button>
+        <button class="action-btn action-btn-in" id="action-in-btn">
+          <span class="action-icon">📥</span>
+          <span class="action-label">입고</span>
+        </button>
+        <button class="action-btn action-btn-out" id="action-out-btn">
+          <span class="action-icon">📤</span>
+          <span class="action-label">출고</span>
+        </button>
+        <button class="action-btn action-btn-return" id="action-return-btn">
+          <span class="action-icon">↩️</span>
+          <span class="action-label">반납</span>
+        </button>
+        <button class="action-btn action-btn-transfer" id="action-transfer-btn">
+          <span class="action-icon">🔀</span>
+          <span class="action-label">이관</span>
+        </button>
+        <button class="action-btn action-btn-erp hidden" id="action-erp-btn">
+          <span class="action-icon">📑</span>
+          <span class="action-label">청구서 관리</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- 라인 선택 (구매/출고 공용) -->
+    <section id="view-line" class="view hidden">
+      <div class="view-header">
+        <h2 id="line-view-title">라인을 선택하세요</h2>
+        <button class="btn-link" id="line-back-btn">← 뒤로</button>
+      </div>
+      <div class="site-grid" id="line-grid"></div>
+    </section>
+
+    <!-- 출고 방식 선택 (라인별 / 건별, app.js PER_CASE_OUT_SITES 사이트 전용) -->
+    <section id="view-out-mode" class="view hidden">
+      <div class="view-header">
+        <h2>출고 방식을 선택하세요</h2>
+        <button class="btn-link" id="out-mode-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="out-mode-context-label"></div>
+      <div class="site-grid">
+        <button class="site-btn" id="out-mode-by-line-btn">라인별 출고</button>
+        <button class="site-btn" id="out-mode-by-order-btn">건별 출고</button>
+      </div>
+    </section>
+
+    <!-- 건별 출고 (app.js PER_CASE_OUT_SITES 사이트 전용) -->
+    <section id="view-order-out" class="view hidden">
+      <div class="view-header">
+        <h2>건별 출고</h2>
+        <button class="btn-link" id="order-out-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="order-out-context-label"></div>
+
+      <div class="manual-entry">
+        <input type="text" id="order-out-no-input" class="input" placeholder="라인구매번호 입력 (예: GH26-0728-0001)" />
+        <button id="order-out-lookup-btn" class="btn btn-secondary">조회</button>
+      </div>
+      <div id="order-out-lookup-error" class="scan-error-text hidden"></div>
+
+      <div id="order-out-list-section" class="hidden">
+        <h3 id="order-out-list-title"></h3>
+
+        <div id="order-out-reader-wrap">
+          <div id="order-out-qr-reader" class="hidden"></div>
+          <div id="order-out-scan-error-text" class="scan-error-text hidden"></div>
+          <button id="order-out-scan-toggle-btn" class="btn btn-secondary btn-block">QR 스캔으로 확인</button>
+        </div>
+
+        <div id="order-out-items" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 홈 / 재고 현황 -->
+    <section id="view-home" class="view hidden">
+      <div id="home-search-sticky" class="search-sticky">
+        <div class="view-header">
+          <h2>재고 현황</h2>
+        </div>
+        <input type="search" id="home-search" class="input" placeholder="자재명 또는 코드로 검색" />
+      </div>
+      <div id="home-stock-list" class="list"></div>
+    </section>
+
+    <!-- QR 스캔 -->
+    <section id="view-scan" class="view hidden">
+      <div class="view-header">
+        <h2 id="scan-view-title">QR 스캔</h2>
+        <button class="btn-link" id="scan-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="scan-context-label"></div>
+
+      <div id="scan-debug-panel" class="scan-debug-panel hidden">
+        <div id="scan-debug-health" class="scan-debug-row"></div>
+        <div id="scan-debug-raw" class="scan-debug-row"></div>
+        <div id="scan-debug-lookup" class="scan-debug-row"></div>
+      </div>
+
+      <div id="scan-reader-wrap">
+        <div id="qr-reader" class="hidden"></div>
+        <div id="ocr-reader-viewport" class="hidden">
+          <video id="ocr-camera-video" autoplay playsinline muted></video>
+          <div class="scan-corner scan-corner-tl"></div>
+          <div class="scan-corner scan-corner-tr"></div>
+          <div class="scan-corner scan-corner-bl"></div>
+          <div class="scan-corner scan-corner-br"></div>
+          <div class="ocr-guide-dim ocr-guide-dim-top"></div>
+          <div class="ocr-guide-dim ocr-guide-dim-bottom"></div>
+          <div class="ocr-guide-hint">자재코드 숫자 중간을 선에 맞춰주세요</div>
+          <div class="ocr-guide-center-line"></div>
+          <div class="ocr-guide-tick ocr-guide-tick-left"></div>
+          <div class="ocr-guide-tick ocr-guide-tick-right"></div>
+          <div id="ocr-scan-indicator" class="ocr-scan-indicator hidden">
+            <div class="spinner-sm"></div>
+            <span>인식 중...</span>
+          </div>
+        </div>
+        <div id="scan-error-text" class="scan-error-text hidden"></div>
+        <div class="scan-btn-row">
+          <button id="ocr-scan-btn" class="btn btn-primary">OCR 스캔</button>
+          <button id="scan-toggle-btn" class="btn btn-primary">QR 스캔 시작</button>
+        </div>
+      </div>
+
+      <div class="manual-entry">
+        <input type="text" id="manual-code-input" class="input" placeholder="또는 자재코드 직접 입력 (앞자리 일부도 가능)" />
+        <button id="manual-lookup-btn" class="btn btn-secondary">조회</button>
+      </div>
+
+      <div id="scan-lookup-error" class="scan-error-text hidden"></div>
+      <div id="manual-code-matches" class="list"></div>
+
+      <div id="scan-result-card" class="card hidden">
+        <div id="scan-item-title" class="card-title">
+          <span id="scan-item-name"></span>
+          <span id="scan-item-id" class="muted"></span>
+        </div>
+
+        <div id="scan-item-info-in" class="item-info-in hidden">
+          <div class="info-row"><span class="info-label">자재코드</span><span id="in-item-code"></span></div>
+          <div class="info-row"><span class="info-label">품명</span><span id="in-item-name"></span></div>
+          <div class="info-row"><span class="info-label">규격</span><span id="in-item-spec"></span></div>
+          <div class="info-row hidden" id="in-item-stock-row"><span class="info-label">현재고</span><span id="in-item-stock"></span></div>
+        </div>
+
+        <div id="scan-po-header" class="po-list-header hidden">📋 발주 현황</div>
+        <div id="scan-po-list" class="po-list hidden"></div>
+        <div id="scan-po-none" class="po-info-none hidden"></div>
+
+        <label class="field-label">수량</label>
+        <input type="number" id="scan-quantity" class="input" min="1" step="1" placeholder="수량 입력" inputmode="numeric" />
+
+        <div class="scan-actions">
+          <button id="scan-cancel-btn" class="btn btn-secondary">취소</button>
+          <button id="scan-add-btn" class="btn btn-primary">추가</button>
+        </div>
+      </div>
+
+      <div id="scan-cart-section" class="cart-section hidden">
+        <div class="cart-header">
+          <h3>담은 목록 (<span id="cart-count">0</span>)</h3>
+          <button class="btn-link" id="cart-clear-btn">전체 삭제</button>
+        </div>
+        <div id="cart-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 구매요청 -->
+    <section id="view-purchase" class="view hidden">
+      <div id="purchase-search-sticky" class="search-sticky">
+        <div class="view-header">
+          <h2>구매요청</h2>
+          <button class="btn-link" id="purchase-back-btn">← 뒤로</button>
+        </div>
+        <div class="scan-context muted" id="purchase-context-label"></div>
+
+        <input type="text" id="purchase-search-input" class="input" placeholder="자재코드 / BQMS / 품명으로 검색" />
+        <input type="text" id="purchase-spec-search-input" class="input" placeholder="규격 검색" />
+
+        <div id="purchase-select-all-row" class="select-all-row hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="purchase-select-all" />
+            전체 선택
+          </label>
+          <button id="purchase-bulk-add-btn" class="btn btn-primary btn-small" disabled>선택된 자재 없음</button>
+        </div>
+      </div>
+      <div id="purchase-search-results" class="list"></div>
+
+      <div id="purchase-result-card" class="card hidden">
+        <div class="item-info-in">
+          <div class="info-row"><span class="info-label">자재코드</span><span id="purchase-item-code"></span></div>
+          <div class="info-row"><span class="info-label">BQMS</span><span id="purchase-item-bqms"></span></div>
+          <div class="info-row"><span class="info-label">품명</span><span id="purchase-item-name"></span></div>
+          <div class="info-row"><span class="info-label">규격</span><span id="purchase-item-spec"></span></div>
+          <div class="info-row"><span class="info-label">사용설비</span><span id="purchase-item-equipment"></span></div>
+        </div>
+
+        <label class="field-label">수량</label>
+        <input type="number" id="purchase-quantity" class="input" min="1" step="1" placeholder="수량 입력" inputmode="numeric" />
+
+        <div class="scan-actions">
+          <button id="purchase-cancel-btn" class="btn btn-secondary">취소</button>
+          <button id="purchase-add-btn" class="btn btn-primary">추가</button>
+        </div>
+      </div>
+
+      <div id="purchase-cart-section" class="cart-section hidden">
+        <div class="cart-header">
+          <h3>담은 목록 (<span id="purchase-cart-count">0</span>)</h3>
+          <button class="btn-link" id="purchase-cart-clear-btn">전체 삭제</button>
+        </div>
+        <div id="purchase-cart-list" class="list"></div>
+        <label class="field-label">필요일자</label>
+        <input type="date" id="purchase-required-date" class="input" />
+        <label class="field-label">특이사항1</label>
+        <input type="text" id="purchase-note1" class="input" placeholder="특이사항1 입력 (선택)" />
+        <label class="field-label">특이사항2</label>
+        <input type="text" id="purchase-note2" class="input" placeholder="특이사항2 입력 (선택)" />
+      </div>
+    </section>
+
+    <!-- 반납 -->
+    <section id="view-return" class="view hidden">
+      <div class="view-header">
+        <h2>반납</h2>
+        <button class="btn-link" id="return-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="return-context-label"></div>
+
+      <div id="return-reader-wrap">
+        <div id="return-qr-reader" class="hidden"></div>
+        <div id="return-ocr-reader-viewport" class="hidden">
+          <video id="return-ocr-camera-video" autoplay playsinline muted></video>
+          <div class="scan-corner scan-corner-tl"></div>
+          <div class="scan-corner scan-corner-tr"></div>
+          <div class="scan-corner scan-corner-bl"></div>
+          <div class="scan-corner scan-corner-br"></div>
+          <div class="ocr-guide-dim ocr-guide-dim-top"></div>
+          <div class="ocr-guide-dim ocr-guide-dim-bottom"></div>
+          <div class="ocr-guide-hint">자재코드 숫자 중간을 선에 맞춰주세요</div>
+          <div class="ocr-guide-center-line"></div>
+          <div class="ocr-guide-tick ocr-guide-tick-left"></div>
+          <div class="ocr-guide-tick ocr-guide-tick-right"></div>
+          <div id="return-ocr-scan-indicator" class="ocr-scan-indicator hidden">
+            <div class="spinner-sm"></div>
+            <span>인식 중...</span>
+          </div>
+        </div>
+        <div id="return-scan-error-text" class="scan-error-text hidden"></div>
+        <div class="scan-btn-row">
+          <button id="return-ocr-scan-btn" class="btn btn-primary">OCR 스캔</button>
+          <button id="return-scan-toggle-btn" class="btn btn-primary">QR 스캔 시작</button>
+        </div>
+      </div>
+
+      <div class="manual-entry">
+        <input type="text" id="return-manual-code-input" class="input" placeholder="또는 자재코드 직접 입력 (예: IT-000001)" />
+        <button id="return-manual-lookup-btn" class="btn btn-secondary">조회</button>
+      </div>
+
+      <div id="return-lookup-error" class="scan-error-text hidden"></div>
+
+      <input type="text" id="return-search-input" class="input" placeholder="자재코드 또는 자재명으로 검색" />
+      <div id="return-search-results" class="list"></div>
+
+      <div id="return-result-card" class="card hidden">
+        <div class="item-info-in">
+          <div class="info-row"><span class="info-label">자재코드</span><span id="return-item-code"></span></div>
+          <div class="info-row"><span class="info-label">품명</span><span id="return-item-name"></span></div>
+          <div class="info-row"><span class="info-label">규격</span><span id="return-item-spec"></span></div>
+        </div>
+
+        <label class="field-label">반납수량</label>
+        <input type="number" id="return-quantity" class="input" min="1" step="1" placeholder="수량 입력" inputmode="numeric" />
+
+        <div class="scan-actions">
+          <button id="return-cancel-btn" class="btn btn-secondary">취소</button>
+          <button id="return-add-btn" class="btn btn-primary">추가</button>
+        </div>
+      </div>
+
+      <div id="return-cart-section" class="cart-section hidden">
+        <div class="cart-header">
+          <h3>담은 목록 (<span id="return-cart-count">0</span>)</h3>
+          <button class="btn-link" id="return-cart-clear-btn">전체 삭제</button>
+        </div>
+        <div id="return-cart-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 이관 메뉴 (이관 요청 / 이관 요청 확인 분기) -->
+    <section id="view-transfer-menu" class="view hidden">
+      <div class="view-header">
+        <h2>이관</h2>
+        <button class="btn-link" id="transfer-menu-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="transfer-menu-context-label"></div>
+      <div class="site-grid">
+        <button class="site-btn" id="transfer-request-btn">이관 요청</button>
+        <button class="site-btn" id="transfer-confirm-btn">이관 요청 확인</button>
+      </div>
+    </section>
+
+    <!-- 이관 요청 (빌리는 사이트) -->
+    <section id="view-transfer-request" class="view hidden">
+      <div id="transfer-search-sticky" class="search-sticky">
+        <div class="view-header">
+          <h2>이관 요청</h2>
+          <button class="btn-link" id="transfer-request-back-btn">← 뒤로</button>
+        </div>
+        <div class="scan-context muted" id="transfer-request-context-label"></div>
+
+        <label class="field-label">공급사이트 (빌릴 곳)</label>
+        <select id="transfer-supply-select" class="select"></select>
+
+        <label class="field-label">자재 검색 (선택 · QR 스캔 또는 자재코드/품명, 비워두면 전체 재고)</label>
+        <div class="manual-entry transfer-search-entry">
+          <input type="text" id="transfer-search-input" class="input" placeholder="자재코드 / 품명" />
+          <button id="transfer-scan-toggle-btn" class="btn btn-secondary">스캔</button>
+          <button id="transfer-search-btn" class="btn btn-primary">조회</button>
+        </div>
+
+        <div id="transfer-select-all-row" class="select-all-row hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="transfer-select-all" />
+            전체 선택
+          </label>
+          <button id="transfer-bulk-add-btn" class="btn btn-primary btn-small" disabled>선택된 자재 없음</button>
+        </div>
+      </div>
+
+      <div id="transfer-qr-reader" class="hidden"></div>
+      <div id="transfer-scan-error-text" class="scan-error-text hidden"></div>
+      <div id="transfer-lookup-error" class="scan-error-text hidden"></div>
+
+      <div id="transfer-search-results" class="list"></div>
+
+      <div id="transfer-result-card" class="card hidden">
+        <div class="item-info-in">
+          <div class="info-row"><span class="info-label">자재코드</span><span id="transfer-item-code"></span></div>
+          <div class="info-row"><span class="info-label">품명</span><span id="transfer-item-name"></span></div>
+          <div class="info-row"><span class="info-label">규격</span><span id="transfer-item-spec"></span></div>
+          <div class="info-row"><span class="info-label">현재고</span><span id="transfer-item-stock"></span></div>
+        </div>
+
+        <label class="field-label">수량</label>
+        <input type="number" id="transfer-quantity" class="input" min="1" step="1" placeholder="수량 입력" inputmode="numeric" />
+
+        <div class="scan-actions">
+          <button id="transfer-cancel-btn" class="btn btn-secondary">취소</button>
+          <button id="transfer-add-btn" class="btn btn-primary">추가</button>
+        </div>
+      </div>
+
+      <div id="transfer-cart-section" class="cart-section hidden">
+        <div class="cart-header">
+          <h3>담은 목록 (<span id="transfer-cart-count">0</span>)</h3>
+          <button class="btn-link" id="transfer-cart-clear-btn">전체 삭제</button>
+        </div>
+        <div id="transfer-cart-list" class="list"></div>
+        <label class="field-label">반납예정일</label>
+        <input type="date" id="transfer-return-date" class="input" />
+      </div>
+    </section>
+
+    <!-- 이관 요청 확인 (공급사이트 담당자 + 반납) -->
+    <section id="view-transfer-confirm" class="view hidden">
+      <div class="view-header">
+        <h2>이관 요청 확인</h2>
+        <button class="btn-link" id="transfer-confirm-back-btn">← 뒤로</button>
+      </div>
+      <div class="scan-context muted" id="transfer-confirm-context-label"></div>
+
+      <h3 class="transfer-section-title">들어온 이관 요청</h3>
+      <div id="transfer-incoming-list" class="list"></div>
+
+      <h3 class="transfer-section-title">승인된 건</h3>
+      <div id="transfer-approved-list" class="list"></div>
+
+      <h3 class="transfer-section-title">반납 (우리가 빌린 자재)</h3>
+      <div id="transfer-returnable-list" class="list"></div>
+    </section>
+
+    <!-- 청구서 관리 (자재담당자/관리자 전용: 구매유형 지정 · ERP 청구서/긴급 등록) -->
+    <section id="view-erp" class="view hidden">
+      <div class="view-header">
+        <h2>청구서 관리</h2>
+        <button class="btn-link" id="erp-back-btn">← 뒤로</button>
+      </div>
+      <div id="erp-site-tabs" class="erp-site-tabs hidden"></div>
+      <div id="erp-bot-status" class="erp-bot-status"></div>
+      <div class="erp-filters">
+        <select id="erp-state-filter" class="select">
+          <option value="">유형상태 전체</option>
+          <option value="__check">확인 대상 (기본값·확인필요)</option>
+          <option value="제안">제안</option>
+          <option value="확인필요">확인필요</option>
+          <option value="확정">확정</option>
+        </select>
+        <select id="erp-urgent-filter" class="select">
+          <option value="">긴급 여부 전체</option>
+          <option value="Y">긴급만</option>
+          <option value="N">긴급 제외</option>
+        </select>
+      </div>
+      <div class="erp-tabs">
+        <button type="button" class="erp-tab-btn is-active" data-tab="pending">미등록</button>
+        <button type="button" class="erp-tab-btn" data-tab="progress">진행·완료</button>
+        <button type="button" class="btn-link hidden" id="erp-repropose-btn">제안 다시 계산</button>
+        <button type="button" class="btn-link" id="erp-refresh-btn">새로고침</button>
+      </div>
+      <div id="erp-select-row" class="select-all-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="erp-select-all" />
+          전체 선택
+        </label>
+        <span id="erp-selected-count" class="muted"></span>
+      </div>
+      <div id="erp-list" class="list"></div>
+    </section>
+
+    <!-- 자재 -->
+    <section id="view-items" class="view hidden">
+      <div id="items-search-sticky" class="search-sticky">
+        <div class="view-header">
+          <h2>자재 목록</h2>
+          <button id="new-item-btn" class="btn btn-secondary btn-small">+ 신규 등록</button>
+        </div>
+        <input type="search" id="items-search" class="input" placeholder="자재명, 코드, 분류로 검색" />
+      </div>
+      <div id="items-list" class="list"></div>
+    </section>
+
+    <!-- 입고확인 -->
+    <section id="view-inbound" class="view hidden">
+      <div id="inbound-header-sticky" class="search-sticky">
+        <div class="view-header">
+          <h2>입고확인</h2>
+          <div class="inbound-view-toggle">
+            <button type="button" class="inbound-view-btn is-active" data-mode="summary">요약</button>
+            <button type="button" class="inbound-view-btn" data-mode="detail">상세</button>
+          </div>
+        </div>
+      </div>
+      <div class="inbound-search">
+        <input type="text" id="inbound-search-input" class="input" placeholder="신청자 이름으로 검색 (예: 홍)" />
+        <button id="inbound-search-btn" class="btn btn-secondary">검색</button>
+      </div>
+      <label class="field-label">요청일자 (선택)</label>
+      <div class="inbound-date-range">
+        <input type="date" id="inbound-date-start" class="input" />
+        <span class="inbound-date-sep">~</span>
+        <input type="date" id="inbound-date-end" class="input" />
+      </div>
+      <label class="field-label">라인 (선택)</label>
+      <select id="inbound-zone-select" class="select"></select>
+      <label class="field-label">자재명 (선택)</label>
+      <input type="text" id="inbound-material-input" class="input" placeholder="자재코드 / BQMS / 품명으로 검색" />
+      <div id="inbound-summary-table" class="inbound-summary-table-wrap">
+        <div class="empty-state">검색 버튼을 눌러 조회하세요.</div>
+      </div>
+      <div id="inbound-summary" class="inbound-summary hidden"></div>
+      <div id="inbound-list" class="list hidden">
+        <div class="empty-state">검색 버튼을 눌러 조회하세요.</div>
+      </div>
+    </section>
+
+    <!-- 이력 -->
+    <section id="view-history" class="view hidden">
+      <div id="history-search-sticky" class="search-sticky">
+        <div class="view-header"><h2>입출고 이력</h2></div>
+        <div class="history-filters">
+          <select id="history-type-filter" class="select">
+            <option value="">전체 유형</option>
+            <option value="IN">입고</option>
+            <option value="OUT">출고</option>
+          </select>
+        </div>
+      </div>
+      <div id="history-list" class="list"></div>
+    </section>
+
+    <!-- 다운로드 -->
+    <section id="view-download" class="view hidden">
+      <div class="view-header"><h2>엑셀 다운로드</h2></div>
+
+      <label class="field-label">기간 (선택)</label>
+      <div class="inbound-date-range">
+        <input type="date" id="download-date-start" class="input" />
+        <span class="inbound-date-sep">~</span>
+        <input type="date" id="download-date-end" class="input" />
+      </div>
+
+      <label class="field-label">라인 (선택)</label>
+      <select id="download-zone-select" class="select"></select>
+
+      <button id="download-search-btn" class="btn btn-secondary btn-block">검색</button>
+
+      <div id="download-summary" class="download-summary hidden"></div>
+
+      <div id="download-buttons" class="download-buttons hidden">
+        <button id="download-purchase-btn" class="btn btn-primary btn-block">구매 다운로드</button>
+        <button id="download-outbound-btn" class="btn btn-primary btn-block">출고 다운로드</button>
+        <button id="download-transaction-btn" class="btn btn-primary btn-block">거래명세서 다운로드</button>
+      </div>
+      <div id="download-result" class="download-result hidden"></div>
+
+      <div class="transfer-download-block">
+        <h3 class="transfer-section-title">이관 다운로드</h3>
+        <label class="field-label">공급사이트 (선택)</label>
+        <select id="download-transfer-supply-select" class="select"></select>
+        <button id="download-transfer-btn" class="btn btn-primary btn-block">이관 다운로드</button>
+        <p class="muted">위 기간(승인일 기준) + 공급사이트 조건으로 승인된 이관 건만 받습니다.</p>
+      </div>
+    </section>
+
+  </main>
+
+  <nav id="bottom-nav" class="hidden">
+    <button class="nav-btn active" data-view="actions"><span class="nav-icon">🔄</span>입출고</button>
+    <button class="nav-btn" data-view="home"><span class="nav-icon">🏠</span>재고</button>
+    <button class="nav-btn" data-view="inbound"><span class="nav-icon">📋</span>입고확인</button>
+    <button class="nav-btn" data-view="items"><span class="nav-icon">📦</span>자재</button>
+    <button class="nav-btn" data-view="history"><span class="nav-icon">🕒</span>이력</button>
+    <button class="nav-btn" data-view="download"><span class="nav-icon">📥</span>다운로드</button>
+  </nav>
+
+  <div id="cart-footer" class="cart-footer hidden">
+    <button id="cart-submit-btn" class="btn btn-primary btn-block">
+      <span id="cart-submit-label">입고 완료</span> (<span id="cart-submit-count">0</span>건)
+    </button>
+  </div>
+
+  <div id="purchase-cart-footer" class="cart-footer hidden">
+    <button id="purchase-submit-btn" class="btn btn-primary btn-block">
+      구매요청 완료 (<span id="purchase-submit-count">0</span>건)
+    </button>
+  </div>
+
+  <div id="return-cart-footer" class="cart-footer hidden">
+    <button id="return-submit-btn" class="btn btn-primary btn-block">
+      반납 완료 (<span id="return-submit-count">0</span>건)
+    </button>
+  </div>
+
+  <div id="transfer-cart-footer" class="cart-footer hidden">
+    <button id="transfer-submit-btn" class="btn btn-primary btn-block">
+      이관 요청 완료 (<span id="transfer-submit-count">0</span>건)
+    </button>
+  </div>
+
+  <div id="erp-footer" class="cart-footer erp-footer hidden">
+    <label class="field-label" for="erp-type-select">구매유형</label>
+    <select id="erp-type-select" class="select"></select>
+    <div id="erp-vars" class="erp-vars"></div>
+    <div id="erp-weekly-hint" class="erp-weekly-hint hidden">
+      <span id="erp-weekly-text"></span>
+      <button type="button" class="btn btn-secondary btn-small" id="erp-weekly-select-btn">함께 선택</button>
+    </div>
+    <div id="erp-footer-warn" class="erp-footer-warn hidden"></div>
+    <div class="erp-footer-actions">
+      <button type="button" id="erp-save-btn" class="btn btn-secondary">유형 저장</button>
+      <button type="button" id="erp-register-btn" class="btn btn-primary">청구서 등록</button>
+      <button type="button" id="erp-urgent-btn" class="btn btn-danger">긴급 등록</button>
+    </div>
+  </div>
+
+  <div id="order-out-cart-footer" class="cart-footer hidden">
+    <button id="order-out-submit-btn" class="btn btn-primary btn-block">
+      일괄 출고 (<span id="order-out-submit-count">0</span>건)
+    </button>
+  </div>
+
+</div>
+
+<div id="modal-root"></div>
+<div id="toast-container"></div>
+
+<div id="batch-loading-overlay" class="batch-loading-overlay hidden">
+  <div class="batch-loading-box">
+    <div class="spinner"></div>
+    <div id="batch-loading-text">처리 중...</div>
+  </div>
+</div>
+
+<!-- OCR 인식 결과 확인 -->
+<div id="ocr-confirm-overlay" class="ocr-confirm-overlay hidden">
+  <div class="ocr-confirm-sheet">
+    <div class="ocr-confirm-label">인식된 자재코드</div>
+    <div id="ocr-confirm-code" class="ocr-confirm-code"></div>
+    <div class="ocr-confirm-actions">
+      <button id="ocr-confirm-ok-btn" class="btn ocr-btn-ok" type="button">확인</button>
+      <button id="ocr-confirm-retry-btn" class="btn ocr-btn-retry" type="button">재인식</button>
+      <button id="ocr-confirm-manual-btn" class="btn ocr-btn-manual" type="button">직접입력</button>
+    </div>
+  </div>
+</div>
+
+<canvas id="ocr-capture-canvas" class="hidden"></canvas>
+
+<script src="lib/html5-qrcode.min.js"></script>
+<script src="lib/qrcode.min.js"></script>
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/tesseract.min.js"></script>
+<script src="js/api.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "name": "UNISEM CS 자재관리 (Hynix)",
+  "short_name": "CS 자재관리 H",
+  "description": "QR 스캔으로 자재 입고/출고/이동을 처리하는 재고 관리 앱",
+  "start_url": "./?v=1",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "overscroll_behavior": "none",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "icons/unisem-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/unisem-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/unisem-icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
