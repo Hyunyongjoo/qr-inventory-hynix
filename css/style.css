@@ -1025,3 +1025,11 @@ html, body {
   border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); color: var(--text);
 }
 .erp-type-pick.is-current { border-color: var(--accent); font-weight: 600; }
+
+/* 하이닉스: 출고 검색 목록의 재고 없음 행 / 세정·수리 항목 버튼 비활성 */
+.out-search-section { margin-top: 12px; }
+.item-row.is-disabled { opacity: 0.5; }
+.quick-item-grid { margin-top: 8px; }
+.quick-item-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.quick-item-btn.is-disabled { opacity: 0.45; border-style: dashed; }
+.quick-item-sub { font-size: 0.75em; opacity: 0.75; font-weight: normal; }

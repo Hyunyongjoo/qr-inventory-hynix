@@ -18,12 +18,30 @@
 const SITES = ['이천', '청주', '용인'];
 // 자재 사진 폴더(하이닉스용 Drive 폴더). 삼성용 폴더와 분리되어 있다.
 const MATERIAL_PHOTO_FOLDER_ID = '1Fk6AYj4lcMvlyoOq8DLfZs6B7-Fp3zZf';
-// TODO(인터뷰): 사이트별 라인 목록은 임시값. 담당자 인터뷰 후 확정한다(js/app.js ZONES도 같이 바꿀 것).
+// 하이닉스는 구매·출고 모두 라인 구분이 없다. 라인 목록이 빈 사이트는 라인 검증(assertZone_)을 통과시키고
+// 시트의 '라인' 열에는 빈칸을 저장한다(열 자체는 나중에 쓸 수 있도록 남겨 둔다). js/app.js ZONES와 같게.
 const ZONES = {
-  '이천': ['M10', 'M14', 'M16'],
-  '청주': ['M11', 'M12', 'M15'],
-  '용인': ['Y1']
+  '이천': [],
+  '청주': [],
+  '용인': []
 };
+// 구매발주및입고 '구매경로' 열 값(안전재고/안전용품 외 하이닉스에서 추가한 값).
+//  - 출고보충: 출고(QR/검색) 확정 시 출고 수량만큼 자동으로 만든 구매 행(자재담당자 O/X 판정 대기)
+//  - 세정/수리: 구매 메뉴의 [세정]/[수리] 화면에서 담은 구매 행(유형제안규칙 '구매경로'로 유상 세정/수리 제안)
+const ROUTE_REPLENISH = '출고보충';
+const ROUTE_CLEANING = '세정';
+const ROUTE_REPAIR = '수리';
+// 출고보충 행에 원래 출고 건(출고 시트 거래코드, 여러 줄이면 쉼표)을 남기는 열. 시트 맨 오른쪽에 자동 추가된다.
+const REPLENISH_TX_COLUMN = '출고거래코드';
+// 하이닉스는 BQMS 대신 'F CODE'라는 명칭을 쓴다(열 위치·역할은 같음). renameBqmsToFCode()로 기존 시트 헤더를
+// 바꾸기 전에도 동작하도록, 읽을 때는 'F CODE'가 없으면 'BQMS'를 읽고(fcodeOf_), 쓸 때는 두 이름에 같은 값을 넣는다
+// (appendRow_는 시트에 있는 헤더만 쓴다).
+const FCODE_HEADER = 'F CODE';
+const LEGACY_FCODE_HEADER = 'BQMS';
+// 세정/수리 버튼 항목 시트(Setup.gs가 만든다). 코드에 품목을 박지 않고 이 시트에서 읽는다.
+const QUICK_ITEM_SHEET_NAME = '세정수리항목';
+const QUICK_ITEM_HEADERS = ['사이트', '구분', '버튼명', '자재코드', '순서', '사용'];
+const QUICK_ITEM_KINDS = [ROUTE_CLEANING, ROUTE_REPAIR];
 // 라인구매번호(예: IC26-0728-0001) 접두사로 쓰는 사이트 코드.
 const SITE_CODES = { '이천': 'IC', '청주': 'CJ', '용인': 'YI' };
 // 구매요청 시 라인 대신 지정할 수 있는 "안전재고구매" 표식. 이 값이 라인으로 들어오면
@@ -125,6 +143,12 @@ function doGet(e) {
         break;
       case 'searchMaterials':
         result = searchMaterials_(e.parameter.site || '', e.parameter.query || '', e.parameter.specQuery || '', e.parameter.scope || '');
+        break;
+      case 'searchOutMaterials':
+        result = searchOutMaterials_(e.parameter.site || '', e.parameter.query || '', e.parameter.specQuery || '');
+        break;
+      case 'quickItems':
+        result = listQuickItems_(e.parameter.site || '', e.parameter.kind || '');
         break;
       case 'getPhotoUrl':
         result = getPhotoUrl_(e.parameter.itemId || '');
@@ -372,7 +396,7 @@ function sheet_(name) {
   // 입고확인 화면 개편(재고사용/입고/출고완료 버튼)에 필요한 컬럼이 없으면 여기서 안전하게 추가한다.
   if (name.slice(-8) === '_구매발주및입고') {
     // 구매유형/ERP 등록 열(Erp.gs ERP_COLUMNS)은 기존 열 뒤 맨 오른쪽에 붙는다.
-    ensureColumnsOnce_(sheet, name, ['누적출고수량', '출고여부', '최종출고일', '비고', '특이사항1', '특이사항2'].concat(ERP_COLUMNS));
+    ensureColumnsOnce_(sheet, name, ['누적출고수량', '출고여부', '최종출고일', '비고', '특이사항1', '특이사항2'].concat(ERP_COLUMNS, [REPLENISH_TX_COLUMN]));
   } else if (name.slice(-3) === '_출고') {
     ensureColumnsOnce_(sheet, name, ['라인구매번호']);
   } else if (name.slice(-5) === '_사용자재') {
@@ -420,16 +444,20 @@ function assertSite_(site) {
   return site;
 }
 
+// 라인 목록이 빈 사이트(하이닉스 전체)는 라인 구분이 없으므로 어떤 값이 와도 통과시키고 빈칸을 돌려준다.
 function assertZone_(site, zone) {
   const zones = ZONES[site] || [];
+  if (!zones.length) return '';
   if (!zones.includes(zone)) throw new Error('올바르지 않은 라인입니다: ' + zone);
   return zone;
 }
 
-// 구매요청 행의 라인 열 값. route = 구매경로(안전재고/안전용품/빈값=일반 라인).
+// 구매요청 행의 라인 열 값. route = 구매경로(안전재고/안전용품/세정/수리/빈값=일반).
+//  - 라인 목록이 빈 사이트(하이닉스): 경로와 상관없이 빈칸 (경로는 구매경로 열로만 판단한다)
 //  - 안전재고: '안전재고' / 일반: 선택한 라인(ZONES 검증)
 //  - 안전용품: SUB_SITE_SAFETY_SITES 사이트면 요청자의 세부사이트(없으면 빈칸), 그 밖의 사이트는 '안전용품'
 function purchaseZoneFor_(site, route, worker, requestedZone) {
+  if (!(ZONES[site] || []).length) return '';
   if (route === SAFETY_STOCK_ZONE) return SAFETY_STOCK_ZONE;
   if (route === SAFETY_SUPPLY_ZONE) return SUB_SITE_SAFETY_SITES.indexOf(site) !== -1 ? String(worker && worker.sub || '') : SAFETY_SUPPLY_ZONE;
   return assertZone_(site, requestedZone);
@@ -437,8 +465,11 @@ function purchaseZoneFor_(site, route, worker, requestedZone) {
 
 // 구매발주및입고 행이 화면의 라인 필터(입고확인·구매 다운로드)에 맞는지. 안전용품/안전재고 필터는 구매경로 열로 본다
 // (세부사이트 적용 사이트의 안전용품 행은 라인 열이 세부사이트 코드 또는 빈칸이므로).
+// 하이닉스 입고확인 화면의 '구분' 필터(출고보충/세정/수리/안전용품)도 구매경로 열로 본다.
 function poRowMatchesZone_(r, zoneQ) {
-  if (zoneQ === SAFETY_SUPPLY_ZONE || zoneQ === SAFETY_STOCK_ZONE) return purchaseRouteOf_(r) === zoneQ;
+  if ([SAFETY_SUPPLY_ZONE, SAFETY_STOCK_ZONE, ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR].indexOf(zoneQ) !== -1) {
+    return purchaseRouteOf_(r) === zoneQ;
+  }
   return String(r['라인'] || '').trim() === zoneQ;
 }
 
@@ -494,35 +525,78 @@ function normalizeSetName_(s) {
 
 // 묶음자재 시트에서 읽는 열. 시트를 엑셀로 다시 올리면서 헤더에 공백이 섞여도("세트명 ", "수 량")
 // 찾을 수 있도록 normalizeHeader_로 비교한다. 필수 열이 없으면 원인을 알 수 있게 오류를 낸다.
-const BUNDLE_HEADERS = ['세트명', '자재코드', 'BQMS', '품명', '규격', '수량'];
+// F CODE 열은 renameBqmsToFCode() 실행 전이면 'BQMS' 헤더로 찾는다.
+const BUNDLE_HEADERS = ['세트명', '자재코드', FCODE_HEADER, '품명', '규격', '수량'];
 const BUNDLE_REQUIRED_HEADERS = ['세트명', '자재코드', '수량'];
+// TODO(세트자재): 하이닉스 세트 자재 구성 목록은 아직 없음. 받으면 [사이트]_묶음자재 시트와 [사이트]_사용자재
+//   시트(품명 "*** 세트명" 행)에 직접 올린다. 구매·출고 모두 이 시트 기준으로 구성 자재별로 풀어 처리한다.
 
-// 세트명으로 그 사이트의 묶음자재 시트에서 구성 자재 행들을 모두 찾는다.
-// "***" 접두사/공백/대소문자와 무관하게 매칭되도록 normalizeSetName_로 정규화해 비교한다.
+// 그 사이트 묶음자재 시트 전체를 한 번 읽어 { 정규화 세트명: [구성 행] }으로 돌려준다.
 // 반환 행은 BUNDLE_HEADERS 이름을 키로 갖는다(시트 헤더 표기와 무관).
-function findBundleComponents_(site, setName) {
+function loadBundleComponentsMap_(site) {
   const sheetName = bundledMaterialsSheetName_(site);
   const sheet = sheet_(sheetName);
   const lastCol = sheet.getLastColumn();
   const heads = lastCol ? headers_(sheet).map(normalizeHeader_) : [];
   const idx = {};
   BUNDLE_HEADERS.forEach(h => { idx[h] = heads.indexOf(normalizeHeader_(h)); });
+  if (idx[FCODE_HEADER] === -1) idx[FCODE_HEADER] = heads.indexOf(normalizeHeader_(LEGACY_FCODE_HEADER));
   const missing = BUNDLE_REQUIRED_HEADERS.filter(h => idx[h] === -1);
   if (missing.length) {
     throw new Error('"' + sheetName + '" 시트 1행에서 ' + missing.map(h => '"' + h + '"').join(', ') +
       ' 열을 찾을 수 없습니다. 헤더를 확인하세요.');
   }
 
+  const map = {};
   const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return [];
-  const name = normalizeSetName_(setName);
-  return sheet.getRange(2, 1, lastRow - 1, lastCol).getValues()
-    .map((row, i) => {
-      const obj = { _row: i + 2 };
-      BUNDLE_HEADERS.forEach(h => { obj[h] = idx[h] === -1 ? '' : row[idx[h]]; });
-      return obj;
-    })
-    .filter(r => normalizeSetName_(r['세트명']) === name);
+  if (lastRow < 2) return map;
+  sheet.getRange(2, 1, lastRow - 1, lastCol).getValues().forEach((row, i) => {
+    const obj = { _row: i + 2 };
+    BUNDLE_HEADERS.forEach(h => { obj[h] = idx[h] === -1 ? '' : row[idx[h]]; });
+    const key = normalizeSetName_(obj['세트명']);
+    if (!key) return;
+    (map[key] = map[key] || []).push(obj);
+  });
+  return map;
+}
+
+// 세트명으로 그 사이트의 묶음자재 시트에서 구성 자재 행들을 모두 찾는다.
+// "***" 접두사/공백/대소문자와 무관하게 매칭되도록 normalizeSetName_로 정규화해 비교한다.
+function findBundleComponents_(site, setName, bundleMap) {
+  return (bundleMap || loadBundleComponentsMap_(site))[normalizeSetName_(setName)] || [];
+}
+
+// 구성 자재를 찾고, 없거나 자재코드/수량이 올바르지 않은 행이 있으면 오류를 낸다
+// (일부 구성품만 빠진 채 세트가 구매·출고되는 것을 막는다). 구매요청과 출고가 함께 쓴다.
+function bundleComponentsOrThrow_(site, setName, bundleMap) {
+  const components = findBundleComponents_(site, setName, bundleMap);
+  if (!components.length) {
+    throw new Error('세트 구성을 찾을 수 없습니다: ' + setName +
+      ' ("' + bundledMaterialsSheetName_(site) + '" 시트의 세트명을 확인하세요)');
+  }
+  const invalid = components.filter(c =>
+    !String(c['자재코드'] || '').trim() || !(Number(c['수량']) > 0));
+  if (invalid.length) {
+    throw new Error('세트 구성 행의 자재코드/수량이 올바르지 않습니다: ' + setName + ' (' +
+      bundledMaterialsSheetName_(site) + ' ' + invalid.map(c => c._row + '행').join(', ') + ')');
+  }
+  return components;
+}
+
+// F CODE 값 읽기: 'F CODE' 열이 없으면(헤더 이름 바꾸기 전) 'BQMS' 열 값.
+function fcodeOf_(r) {
+  if (!r) return '';
+  const v = r[FCODE_HEADER];
+  if (v !== undefined && v !== null && String(v) !== '') return v;
+  return r[LEGACY_FCODE_HEADER] || '';
+}
+
+// 행 객체에 F CODE를 쓸 때: 두 헤더 이름에 같은 값을 넣는다(시트에 있는 쪽만 실제로 기록된다).
+function fcodeFields_(v) {
+  const o = {};
+  o[FCODE_HEADER] = v || '';
+  o[LEGACY_FCODE_HEADER] = v || '';
+  return o;
 }
 
 function headers_(sheet) {
@@ -1128,6 +1202,7 @@ function checkInbound_(site, name, startDate, endDate, zone, materialQuery) {
     lineOrderNo: r.lineOrderNo,
     purchaseReqNo: r.purchaseReqNo,
     zone: r.zone,
+    route: r.route,
     itemId: r.itemId,
     itemName: r.itemName,
     spec: r.spec,
@@ -1158,7 +1233,7 @@ function normalizeForSearch_(s) {
 // lowerQuery는 호출부(checkInbound_)에서 이미 trim + toLowerCase + normalizeForSearch_ 처리된 값이다.
 function materialMatchesQuery_(r, lowerQuery) {
   const code = normalizeForSearch_(String(r['자재코드'] || '').toLowerCase());
-  const bqms = normalizeForSearch_(String(r['BQMS'] || '').toLowerCase());
+  const bqms = normalizeForSearch_(String(fcodeOf_(r) || '').toLowerCase());
   const itemName = normalizeForSearch_(String(r['자재명'] || '').toLowerCase());
   if (code.includes(lowerQuery) || bqms.includes(lowerQuery) || itemName.includes(lowerQuery)) return true;
 
@@ -1246,6 +1321,10 @@ function poRowToInboundView_(site, po, stockMap, pendingMap) {
     requestDate: po['요청일자'] || '',
     requester: po['신청자'] || '',
     zone: po['라인'] || '',
+    // 구매경로(출고보충/세정/수리/안전용품/안전재고, 빈값 = 일반). 하이닉스 화면은 라인 대신 이 값을 '구분'으로 보여 준다.
+    route: purchaseRouteOf_(po),
+    replenish: isReplenishRow_(po),
+    outTxIds: po[REPLENISH_TX_COLUMN] || '',
     itemId: itemId,
     itemName: po['자재명'] || '',
     spec: po['규격'] || '',
@@ -1371,7 +1450,6 @@ function appendAdhocReceiptRow_(site, item, qty) {
     '요청일자': '',
     '신청자': '',
     '라인': '',
-    'BQMS': '',
     '자재코드': item.ItemID,
     '자재명': item.ItemName,
     '규격': item.Spec || '',
@@ -1398,7 +1476,7 @@ const SEARCH_MATERIALS_DEBUG = true;
 // 쉼표로 여러 값을 담을 수 있고 공백 제거 후 비교해야 해서 별도 로직(matchesHangulField_)으로
 // 처리한다. 이 배열을 SSOT로 두고 matchesSearchQuery_/디버그 로그가 함께 사용해, 필드 목록이
 // 여러 곳에서 따로 흩어져 실수로 어긋나는 일을 막는다.
-const SEARCH_MATERIALS_QUERY_FIELDS_ = ['자재코드', 'BQMS', '품명', '사용설비'];
+const SEARCH_MATERIALS_QUERY_FIELDS_ = ['자재코드', FCODE_HEADER, LEGACY_FCODE_HEADER, '품명', '사용설비'];
 const SEARCH_MATERIALS_HANGUL_FIELD_ = '한글검색';
 
 // 문자열에서 모든 공백(스페이스/탭 등)을 제거한다. 한글검색 컬럼 비교에서
@@ -1490,12 +1568,112 @@ function searchMaterials_(site, query, specQuery, scope) {
     : rows;
   return filtered.map(r => ({
     itemId: r['자재코드'] || '',
-    bqms: r['BQMS'] || '',
+    bqms: fcodeOf_(r),
     itemName: r['품명'] || '',
     spec: r['규격'] || '',
     equipment: r['사용설비'] || '',
     note: r['비고'] || ''
   }));
+}
+
+// 출고 화면의 자재 검색 목록(하이닉스). 사용자재 시트 기준(안전용품 포함 전체)으로 searchMaterials_와 같은 규칙으로
+// 찾고, 현재고를 함께 돌려준다. 현재고 0 이하인 자재는 화면에서 "재고 없음"으로 선택할 수 없다.
+// 세트("*** 세트명")는 묶음자재 시트의 구성 자재별 현재고와, 지금 재고로 출고할 수 있는 최대 세트 수(maxSets),
+// 부족한 구성 자재(shortage: 세트 1개 기준)를 함께 준다. 검색어가 둘 다 비면 빈 목록.
+const OUT_SEARCH_MAX_ROWS = 200;
+function searchOutMaterials_(site, query, specQuery) {
+  assertSite_(site);
+  const q = (query || '').toString().trim().toLowerCase();
+  const specQ = (specQuery || '').toString().trim().toLowerCase();
+  if (!q && !specQ) return [];
+  const rows = readAll_(sheet_(usedMaterialsSheetName_(site))).filter(r => {
+    const mainOk = !q || matchesSearchQuery_(site, r, q);
+    const specOk = !specQ || String(r['규격'] || '').toLowerCase().includes(specQ);
+    return mainOk && specOk;
+  }).slice(0, OUT_SEARCH_MAX_ROWS);
+  if (!rows.length) return [];
+
+  const stockMap = buildStockMap_(site);
+  const unitMap = buildItemUnitMap_();
+  let bundleMap = null;
+  const stockOf = code => stockMap[String(code || '').trim()] || 0;
+
+  return rows.map(r => {
+    const base = {
+      itemId: String(r['자재코드'] || '').trim(),
+      bqms: fcodeOf_(r),
+      itemName: r['품명'] || '',
+      spec: r['규격'] || '',
+      equipment: r['사용설비'] || ''
+    };
+    if (isSetItemName_(base.itemName)) {
+      base.isSet = true;
+      base.setName = String(base.itemName).trim();
+      try {
+        if (!bundleMap) bundleMap = loadBundleComponentsMap_(site);
+        const comps = bundleComponentsOrThrow_(site, base.setName, bundleMap);
+        base.components = comps.map(c => {
+          const code = String(c['자재코드']).trim();
+          const exempt = isEnvSafetyCode_(code);
+          return { itemId: code, itemName: c['품명'] || '', spec: c['규격'] || '', perSet: Number(c['수량']),
+            stock: exempt ? null : stockOf(code), stockExempt: exempt };
+        });
+        const limits = base.components.filter(c => !c.stockExempt).map(c => Math.floor(c.stock / c.perSet));
+        base.maxSets = limits.length ? Math.max(0, Math.min.apply(null, limits)) : Infinity;
+        base.shortage = base.components.filter(c => !c.stockExempt && c.stock < c.perSet)
+          .map(c => c.itemName + '(' + c.itemId + ') 현재고 ' + c.stock + ' / 세트당 ' + c.perSet);
+      } catch (err) {
+        base.components = [];
+        base.maxSets = 0;
+        base.shortage = [];
+        base.error = String(err && err.message || err);
+      }
+      if (base.maxSets === Infinity) base.maxSets = null; // 모두 재고 관리 제외 품목
+      return base;
+    }
+    base.stockExempt = isEnvSafetyCode_(base.itemId);
+    base.stock = base.stockExempt ? null : stockOf(base.itemId);
+    base.unit = unitMap[base.itemId] || '';
+    return base;
+  });
+}
+
+// [세정]/[수리] 화면의 항목 버튼 목록. 세정수리항목 시트에서 그 사이트·구분의 사용(Y) 행을 순서대로 읽고,
+// 자재코드가 그 사이트 사용자재 시트에 있는지(valid) + 품명/규격/F CODE를 붙여 돌려준다.
+// 시트가 없거나 항목이 없으면 빈 배열(화면이 "등록된 항목이 없습니다"를 보여 준다).
+function listQuickItems_(site, kind) {
+  assertSite_(site);
+  const k = String(kind || '').trim();
+  if (QUICK_ITEM_KINDS.indexOf(k) === -1) throw new Error('올바르지 않은 구분입니다: ' + k);
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(QUICK_ITEM_SHEET_NAME);
+  if (!sheet) return [];
+  const items = readAll_(sheet)
+    .filter(r => String(r['사이트'] || '').trim() === site &&
+      stripSpaces_(r['구분']) === k &&
+      String(r['사용'] || 'Y').trim().toUpperCase() !== 'N' &&
+      String(r['자재코드'] || '').trim())
+    .sort((a, b) => ((Number(a['순서']) || 9999) - (Number(b['순서']) || 9999)) || (a._row - b._row));
+  if (!items.length) return [];
+
+  const used = {};
+  readAll_(sheet_(usedMaterialsSheetName_(site))).forEach(r => {
+    const code = normalizeMaterialCode_(r['자재코드']);
+    if (code && !used[code]) used[code] = r;
+  });
+  return items.map(r => {
+    const itemId = String(r['자재코드']).trim();
+    const u = used[normalizeMaterialCode_(itemId)];
+    return {
+      label: String(r['버튼명'] || '').trim() || itemId,
+      itemId: u ? String(u['자재코드']).trim() : itemId,
+      valid: !!u,
+      reason: u ? '' : '사용자재 시트에 없는 자재코드입니다 (' + usedMaterialsSheetName_(site) + ' 시트에 추가하세요)',
+      itemName: u ? (u['품명'] || '') : '',
+      spec: u ? (u['규격'] || '') : '',
+      bqms: u ? fcodeOf_(u) : '',
+      equipment: u ? (u['사용설비'] || '') : ''
+    };
+  });
 }
 
 // 구매 화면 사진보기용: 지정된 Drive 폴더에서 "자재코드.jpg" → "자재코드.jpeg" → "자재코드.png"
@@ -1547,9 +1725,12 @@ function submitPurchase_(body) {
     // 이 사이트 사용자재 시트의 안전용품 자재인지 검증한다.
     const isSafetySupply = !isSafetyStock &&
       (String(body.zone || '').trim() === SAFETY_SUPPLY_ZONE || body.safetySupply === true);
+    // 하이닉스 [세정]/[수리] 화면: 구매경로 열에 세정/수리를 남겨 유형제안규칙('구매경로')이 유상 세정/수리를 제안하게 한다.
+    const kind = String(body.purchaseKind || '').trim();
+    const quickKind = !isSafetyStock && !isSafetySupply && QUICK_ITEM_KINDS.indexOf(kind) !== -1 ? kind : '';
     if (isSafetyStock) assertManagerRole_(body.pin);
     const worker = handleLogin_(body.pin);
-    const route = isSafetyStock ? SAFETY_STOCK_ZONE : isSafetySupply ? SAFETY_SUPPLY_ZONE : '';
+    const route = isSafetyStock ? SAFETY_STOCK_ZONE : isSafetySupply ? SAFETY_SUPPLY_ZONE : quickKind;
     const zone = purchaseZoneFor_(site, route, worker, body.zone);
     const stockUsageDefault = isSafetyStock ? 'X' : '';
     const items = Array.isArray(body.items) ? body.items : [];
@@ -1581,19 +1762,7 @@ function submitPurchase_(body) {
       // 계산한 요청수량을 각 구성 자재마다 한 행씩 등록한다. 비고에 세트명을 남겨 입고확인
       // 화면에서 같은 세트 주문임을 알아볼 수 있게 한다.
       if (isSetItemName_(itemName)) {
-        const components = findBundleComponents_(site, itemName);
-        if (!components.length) {
-          throw new Error('세트 구성을 찾을 수 없습니다: ' + itemName +
-            ' ("' + bundledMaterialsSheetName_(site) + '" 시트의 세트명을 확인하세요)');
-        }
-        // 자재코드가 비었거나 수량이 숫자가 아닌 구성 행은 조용히 빼지 않고 오류로 알린다
-        // (일부 구성품만 빠진 채 세트가 등록되는 것을 막는다).
-        const invalid = components.filter(c =>
-          !String(c['자재코드'] || '').trim() || !(Number(c['수량']) > 0));
-        if (invalid.length) {
-          throw new Error('세트 구성 행의 자재코드/수량이 올바르지 않습니다: ' + itemName + ' (' +
-            bundledMaterialsSheetName_(site) + ' ' + invalid.map(c => c._row + '행').join(', ') + ')');
-        }
+        const components = bundleComponentsOrThrow_(site, itemName);
 
         components.forEach(comp => {
           const compItemId = String(comp['자재코드']).trim();
@@ -1605,7 +1774,7 @@ function submitPurchase_(body) {
               '신청자': worker.name,
               '라인': zone,
               '구매경로': route,
-              'BQMS': comp['BQMS'] || '',
+              ...fcodeFields_(comp[FCODE_HEADER]),
               '자재코드': compItemId,
               '자재명': comp['품명'] || '',
               '규격': comp['규격'] || '',
@@ -1637,7 +1806,7 @@ function submitPurchase_(body) {
           '신청자': worker.name,
           '라인': zone,
           '구매경로': route,
-          'BQMS': it.bqms || '',
+          ...fcodeFields_(it.bqms),
           '자재코드': itemId,
           '자재명': itemName,
           '규격': it.spec || '',
@@ -1857,7 +2026,7 @@ function getPurchaseByLineOrderNo_(site, orderNo) {
 
   return matched.map(r => ({
     itemId: r['자재코드'] || '',
-    bqms: r['BQMS'] || '',
+    bqms: fcodeOf_(r),
     itemName: r['자재명'] || '',
     spec: r['규격'] || '',
     zone: r['라인'] || '',
@@ -2110,6 +2279,7 @@ function checkOutboundQty_(body) {
   assertManagerRole_(body.pin);
   const row = findPoRowByIndex_(site, body.rowIndex);
   if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 이 화면에서 출고할 수 없습니다.');
+  if (isReplenishRow_(row)) throw new Error(REPLENISH_NO_OUTBOUND_MESSAGE);
   if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료 처리된 요청입니다.');
   const qty = parseOutboundQty_(body.quantity);
   assertWithinOutboundLimit_(row, (Number(row['누적출고수량']) || 0) + qty);
@@ -2130,7 +2300,11 @@ function checkOutboundQty_(body) {
     shipLimitQty, shippableQty: Math.max(0, shipLimitQty - shippedCumulative) };
 }
 
+// 출고보충 행은 이미 출고된 수량을 채우는 구매라서, 입고확인 화면의 [출고] 버튼 대상이 아니다.
+const REPLENISH_NO_OUTBOUND_MESSAGE = '출고보충 건은 이미 출고된 수량을 채우는 구매라 이 화면에서 출고하지 않습니다.';
+
 // 입고확인 화면의 "출고완료" 버튼: 재고사용(O) 또는 입고완료 상태인 요청을 그 라인으로 출고 처리한다.
+// 하이닉스: 이 버튼(구매 버튼으로 산 건의 출고)은 출고보충 구매 행을 만들지 않는다(보충은 QR/검색 출고만).
 // 입력받은 수량만큼만 그 행의 누적출고수량에 더하고(선입선출로 다른 행을 건드리지 않음),
 // 누적출고수량과 요청수량을 비교해 출고여부를 부분출고/출고완료로 자동 판정한다.
 // 출고 시트에도 이번에 출고한 수량만큼 한 줄을 기록한다(라인구매번호 포함, 추후 QR 출고 연동용).
@@ -2143,6 +2317,7 @@ function outboundComplete_(body) {
     const row = findPoRowByIndex_(site, body.rowIndex);
 
     if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 이 화면에서 출고할 수 없습니다.');
+    if (isReplenishRow_(row)) throw new Error(REPLENISH_NO_OUTBOUND_MESSAGE);
     if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료 처리된 요청입니다.');
 
     const stockUse = String(row['재고사용(O,X)'] || '').trim().toUpperCase();
@@ -2342,6 +2517,8 @@ function applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty) {
     if (String(r['자재코드']) !== String(itemId)) return false;
     if (String(r['라인'] || '').trim() !== String(zone).trim()) return false;
     if (isCancelledRow_(r)) return false;
+    // 출고보충 행은 출고로 생긴 "채울 구매"이므로 출고 대상이 아니다(같은 출고가 다시 잡히지 않게).
+    if (isReplenishRow_(r)) return false;
     const cumulativeIn = Number(r['누적입고수량']) || 0;
     return isStockCoveredRow_(r) || cumulativeIn > 0;
   });
@@ -2377,55 +2554,187 @@ function applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty) {
   return allocations;
 }
 
-// QR 스캔 출고: 같은 자재+라인의 구매요청 건들을 선입선출로 매칭해 각 건의 누적출고수량/출고여부를
-// 갱신하고, 매칭된 건별로 출고 시트에 행을 나눠 기록한다(라인구매번호 포함, 건별 이력 추적용).
+// QR 스캔 출고 / 검색 출고 (하이닉스 흐름: 재고에서 먼저 출고하고, 출고한 수량만큼 구매를 걸어 채운다).
+//  body: { site, pin, quantity, itemId } 또는 세트 { site, pin, quantity, setName("*** 세트명") }
+//  1) 출고할 자재 목록을 만든다. 세트는 묶음자재 시트 기준으로 구성 자재별(구성수량 × 세트수량)로 푼다.
+//     세트 자체는 재고·출고·구매 행에 남지 않는다.
+//  2) 모든 자재의 현재고를 먼저 검사해, 하나라도 부족하면 아무것도 바꾸지 않고 부족한 자재를 모두 적어 거부한다.
+//  3) 자재마다 기존과 같이 구매 건 선입선출 장부 처리(출고보충 행 제외) → 출고 시트 기록 → 현재고 차감.
+//  4) 출고한 자재·수량만큼 구매발주및입고 시트에 출고보충 행을 만든다(appendReplenishRows_, 재고사용 빈칸 =
+//     재고확인중 → 자재담당자가 입고확인 화면에서 재고사용(O)/구매필요(X)로 판정).
 function stockOut_(body) {
   const lock = scriptLock_();
   lock.waitLock(30000);
   try {
     const site = assertSite_(body.site);
     const zone = assertZone_(site, body.zone);
-    const { itemId, quantity, pin } = body;
-    const qty = Number(quantity);
+    const qty = Number(body.quantity);
     if (!qty || qty <= 0) throw new Error('출고 수량은 0보다 커야 합니다.');
-    const item = assertItemExists_(itemId);
-    const worker = handleLogin_(pin);
+    const worker = handleLogin_(body.pin);
 
-    if (!isEnvSafetyCode_(itemId)) { // 환경안전용품(자재코드)은 재고 관리 제외라 재고 0이어도 출고
-      const current = getStockQty_(site, itemId);
-      if (current < qty) throw new Error(`재고 부족: 현재고 ${current}${item.Unit || ''}, 출고 요청 ${qty}${item.Unit || ''}`);
-    }
+    const setName = String(body.setName || '').trim() ||
+      (isSetItemName_(body.itemName) && !String(body.itemId || '').trim() ? String(body.itemName).trim() : '');
+    const lines = resolveOutboundLines_(site, body.itemId, setName, qty);
+    assertOutboundStock_(site, lines, setName);
 
-    // 스캔한 수량만큼, 같은 자재+라인의 구매요청 건들을 선입선출로 "출고됨" 처리하고(구매발주및입고
-    // 시트의 누적출고수량/출고여부 갱신), 각 건에서 차감된 수량(+라인구매번호)을 돌려받는다.
-    const allocations = applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty);
-
-    // 건별로 매칭된 수량만큼 출고 시트에 행을 나눠 기록한다(예: 10개 출고가 두 건에서
-    // 6개/4개로 나뉘어 차감됐다면 출고 시트에도 두 줄로 남긴다).
-    let remaining = qty;
-    allocations.forEach((a) => {
-      logTransaction_(site, {
-        itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
-        quantity: a.appliedQty, worker: worker.name, lineOrderNo: a.lineOrderNo
-      });
-      remaining -= a.appliedQty;
+    lines.forEach(l => {
+      l.txIds = recordOutboundLine_(site, l.item, l.qty, zone, worker);
+      l.stockAfter = isEnvSafetyCode_(l.itemId) ? '' : getStockQty_(site, l.itemId);
     });
-    // 어떤 구매요청 건에도 매칭되지 않은 나머지(예: 구매요청 없이 재고만 있는 자재)는
-    // 라인구매번호 없이 한 줄로 기록한다.
-    if (remaining > 0) {
-      logTransaction_(site, {
-        itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
-        quantity: remaining, worker: worker.name
-      });
+
+    // 출고보충 구매 행은 부가 처리라 실패해도 이미 끝난 출고는 그대로 성공 처리하고, 결과에 알린다.
+    let replenished = 0;
+    let replenishError = '';
+    try {
+      replenished = appendReplenishRows_(site, worker, lines, setName);
+    } catch (err) {
+      replenishError = String(err && err.message || err);
+      Logger.log('출고보충 구매 행 등록 실패 [' + site + ']: ' + replenishError);
     }
 
-    // 방금 기록한 출고수량만큼 재고 시트의 현재고를 직접 차감한다.
-    const newQty = decrementStockQuantity_(site, itemId, qty, item);
-
-    return { newQuantity: newQty };
+    return {
+      newQuantity: lines.length === 1 ? lines[0].stockAfter : null,
+      components: lines.map(l => ({ itemId: l.itemId, itemName: l.item.ItemName, qty: l.qty, stockAfter: l.stockAfter })),
+      replenished,
+      replenishError
+    };
   } finally {
     lock.releaseLock();
   }
+}
+
+// 출고할 자재 목록 [{ itemId, qty, item, comp }]. 세트는 구성 자재별로 풀고, 같은 자재코드가 여러 구성 행에
+// 있으면 합친다. 구성 자재가 Items 시트에 없으면 묶음자재 시트 값(품명/규격)으로 출고 기록을 남긴다.
+function resolveOutboundLines_(site, itemId, setName, qty) {
+  if (setName) {
+    const comps = bundleComponentsOrThrow_(site, setName);
+    const byCode = {};
+    const lines = [];
+    comps.forEach(c => {
+      const code = String(c['자재코드']).trim();
+      const key = normalizeMaterialCode_(code);
+      const add = qty * Number(c['수량']);
+      if (byCode[key]) { byCode[key].qty += add; return; }
+      let item;
+      try {
+        item = assertItemExists_(code);
+      } catch (err) {
+        item = { ItemID: code, ItemName: c['품명'] || '', Spec: c['규격'] || '', Unit: '' };
+      }
+      byCode[key] = { itemId: code, qty: add, item, comp: c };
+      lines.push(byCode[key]);
+    });
+    return lines;
+  }
+  const id = String(itemId || '').trim();
+  if (!id) throw new Error('출고할 자재가 없습니다.');
+  return [{ itemId: id, qty, item: assertItemExists_(id) }];
+}
+
+// 현재고보다 많은 수량은 출고할 수 없다(앱에서도 막지만 서버에서 다시 검증). 세트는 구성 자재 중 하나라도
+// 부족하면 세트 전체를 막고, 부족한 자재를 모두 메시지에 적는다. 자재코드 '환경안전용품'은 재고 관리 제외라 검사하지 않는다.
+function assertOutboundStock_(site, lines, setName) {
+  const stockMap = buildStockMap_(site);
+  const short = [];
+  lines.forEach(l => {
+    if (isEnvSafetyCode_(l.itemId)) return;
+    const current = stockMap[String(l.itemId)] || 0;
+    if (current < l.qty) {
+      short.push({ itemId: l.itemId, name: l.item.ItemName || '', current, need: l.qty, unit: l.item.Unit || '' });
+    }
+  });
+  if (!short.length) return;
+  if (!setName && short.length === 1) {
+    const s = short[0];
+    throw new Error(`재고 부족: 현재고 ${s.current}${s.unit}, 출고 요청 ${s.need}${s.unit}`);
+  }
+  throw new Error('재고 부족' + (setName ? ' (세트 ' + setName + ' 출고 불가)' : '') + ': ' +
+    short.map(s => `${s.name}(${s.itemId}) 현재고 ${s.current}, 필요 ${s.need}`).join(' / '));
+}
+
+// 자재 1건 출고 기록: 같은 자재+라인의 구매 건들을 선입선출로 "출고됨" 처리하고(출고보충 행 제외),
+// 매칭된 건별로 출고 시트에 행을 나눠 기록한 뒤(남는 수량은 라인구매번호 없이 한 줄) 현재고를 차감한다.
+// 출고 시트에 쓴 거래코드 목록을 돌려준다(출고보충 행의 출고거래코드 열에 남김). 락 안에서만 호출한다.
+function recordOutboundLine_(site, item, qty, zone, worker) {
+  const itemId = item.ItemID;
+  const allocations = applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty);
+  const txIds = [];
+  let remaining = qty;
+  allocations.forEach(a => {
+    txIds.push(logTransaction_(site, {
+      itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
+      quantity: a.appliedQty, worker: worker.name, lineOrderNo: a.lineOrderNo
+    }));
+    remaining -= a.appliedQty;
+  });
+  if (remaining > 0) {
+    txIds.push(logTransaction_(site, {
+      itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
+      quantity: remaining, worker: worker.name
+    }));
+  }
+  decrementStockQuantity_(site, itemId, qty, item);
+  return txIds;
+}
+
+// 출고한 자재·수량만큼 구매발주및입고 시트에 출고보충 행을 만든다(출고 1회 = 라인구매번호 1개).
+//  요청일자 = 출고일, 신청자 = 출고한 사람, 요청수량 = 출고수량, 현재고수량 = 출고 후 재고,
+//  재고사용(O,X) = 빈칸(= 화면 상태 '재고확인중', 자재담당자 판정 대기), 구매경로 = 출고보충,
+//  비고 = [출고보충](세트면 [세트: 세트명]도), 출고거래코드 = 출고 시트 거래코드(쉼표 구분).
+// 자재코드 '환경안전용품'은 본사 지급 품목이라 보충하지 않는다. 구매유형은 기존 제안 규칙으로 정한다.
+// 반환: 만든 행 수.
+function appendReplenishRows_(site, worker, lines, setName) {
+  const targets = lines.filter(l => !isEnvSafetyCode_(l.itemId) && l.qty > 0);
+  if (!targets.length) return 0;
+  const sheet = sheet_(poInSheetName_(site));
+  const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
+  const lineOrderNo = generateLineOrderNo_(site);
+  const note = '[' + ROUTE_REPLENISH + ']' + (setName ? ' [세트: ' + setName + ']' : '');
+  const rows = targets.map(l => {
+    const fcode = l.comp ? fcodeOf_(l.comp) : lookupBqmsForItem_(site, l.itemId);
+    const row = Object.assign({
+      '요청일자': today,
+      '신청자': worker.name,
+      '라인': '',
+      '구매경로': ROUTE_REPLENISH,
+      '자재코드': l.itemId,
+      '자재명': l.item.ItemName || '',
+      '규격': l.item.Spec || '',
+      '필요일자': '',
+      '요청수량': l.qty,
+      '현재고수량': l.stockAfter === '' ? 0 : l.stockAfter,
+      '재고사용(O,X)': '',
+      '누적입고수량': '',
+      '잔여수량': l.qty,
+      '입고여부': '미입고',
+      '최종입고일': '',
+      '라인구매번호': lineOrderNo,
+      '비고': note
+    }, fcodeFields_(fcode));
+    row[REPLENISH_TX_COLUMN] = (l.txIds || []).join(',');
+    return { l, row };
+  });
+
+  let ctx = null;
+  try {
+    ctx = proposalContext_(site);
+  } catch (err) {
+    Logger.log('출고보충 구매유형 제안 준비 실패 [' + site + ']: ' + (err && err.message || err));
+  }
+  rows.forEach(p => {
+    if (!ctx) return;
+    try {
+      const v = proposalToRowValues_(proposeTypeForRow_(p.row, ctx));
+      if (v['구매유형코드'] || v['유형상태']) Object.assign(p.row, v);
+    } catch (err) {
+      Logger.log('출고보충 구매유형 제안 실패 [' + site + ' ' + p.l.itemId + ']: ' + (err && err.message || err));
+    }
+  });
+  rows.forEach(p => {
+    registerNewItemIfMissing_(p.l.itemId, p.l.item.ItemName || '', p.l.item.Spec || '');
+    appendRow_(sheet, p.row);
+  });
+  return rows.length;
 }
 
 // 건별 출고: 라인구매번호로 조회한 여러 자재를 한 번에 출고 처리한다 (건 하나당 락 1회).
@@ -2484,6 +2793,7 @@ function stockReturn_(body) {
     const sheet = sheet_(returnSheetName_(site));
     const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
     let count = 0;
+    const messages = [];
 
     items.forEach(it => {
       const itemId = String(it.itemId || '').trim();
@@ -2503,20 +2813,79 @@ function stockReturn_(body) {
 
       incrementStockQuantity_(site, itemId, qty, item);
       count++;
+
+      // 반납한 만큼 출고보충 구매도 줄인다(판정 전 행만). 부가 처리라 실패해도 반납은 그대로 성공.
+      try {
+        const res = reduceReplenishOnReturn_(site, itemId, qty);
+        if (res.message) messages.push((item.ItemName || itemId) + ': ' + res.message);
+      } catch (err) {
+        Logger.log('반납 출고보충 차감 실패 [' + site + ' ' + itemId + ']: ' + (err && err.message || err));
+        messages.push((item.ItemName || itemId) + ': 출고보충 구매 행 차감 실패 - 시트에서 확인하세요');
+      }
     });
 
     if (!count) throw new Error('올바른 반납 항목이 없습니다.');
-    return { count };
+    return { count, messages };
   } finally {
     lock.releaseLock();
   }
+}
+
+// 반납 시 출고보충 구매 행 차감(출고 취소 버튼은 따로 없다).
+// 같은 자재의 출고보충 행 중 아직 판정 전(화면 상태 재고확인중 = 재고사용(O,X) 빈칸, ERP상태 빈칸)인 행을
+// 최근 것부터(요청일자 내림차순, 같으면 아래 행부터) 찾아 반납 수량만큼 요청수량/잔여수량을 줄이고,
+// 0이 되면 그 행을 취소(재고사용(O,X)=취소, 구매요청번호=취소)한다. 비고에 [반납차감 N]을 덧붙인다.
+// 이미 판정(O/X/보류)됐거나 ERP 등록된 분량은 바꾸지 않고, 남은 수량을 안내 문구로 돌려준다.
+// 반환 { reduced: 줄인 수량, cancelled: 취소한 행 수, leftover: 줄이지 못한 수량, message }. 락 안에서 호출한다.
+function reduceReplenishOnReturn_(site, itemId, qty) {
+  const sheet = sheet_(poInSheetName_(site));
+  const code = normalizeMaterialCode_(itemId);
+  const all = readAll_(sheet).filter(r => normalizeMaterialCode_(r['자재코드']) === code && isReplenishRow_(r));
+  const open = all
+    .filter(r => computeInboundStatus_(r).status === '재고확인중' && !erpStatusOf_(r) && (Number(r['요청수량']) || 0) > 0)
+    .sort((a, b) => {
+      const da = a['요청일자'] ? new Date(a['요청일자']).getTime() : 0;
+      const db = b['요청일자'] ? new Date(b['요청일자']).getTime() : 0;
+      if (da !== db) return db - da;
+      return (b._row || 0) - (a._row || 0);
+    });
+
+  let remaining = qty;
+  let reduced = 0;
+  let cancelled = 0;
+  open.forEach(r => {
+    if (remaining <= 0) return;
+    const requested = Number(r['요청수량']) || 0;
+    const cut = Math.min(requested, remaining);
+    const left = requested - cut;
+    const note = String(r['비고'] || '').trim();
+    const updates = { '비고': (note ? note + ' ' : '') + '[반납차감 ' + cut + ']' };
+    if (left > 0) {
+      updates['요청수량'] = left;
+      updates['잔여수량'] = Math.max(0, left - (Number(r['누적입고수량']) || 0));
+    } else {
+      updates['재고사용(O,X)'] = '취소';
+      if (!hasRealPurchaseReqNo_(r)) updates['구매요청번호'] = '취소';
+      cancelled++;
+    }
+    updateRow_(sheet, r._row, updates);
+    remaining -= cut;
+    reduced += cut;
+  });
+
+  const parts = [];
+  if (reduced) parts.push('출고보충 구매 ' + reduced + '개 차감' + (cancelled ? '(' + cancelled + '건 취소)' : ''));
+  if (remaining > 0 && all.length) {
+    parts.push('나머지 ' + remaining + '개는 출고보충 구매가 이미 판정/ERP 등록되어 그대로 두었습니다 (입고확인 화면에서 확인)');
+  }
+  return { reduced, cancelled, leftover: remaining, message: parts.join(', ') };
 }
 
 // 자재코드로 해당 사이트 사용자재 시트에서 BQMS 값을 조회한다. 못 찾으면 빈 문자열.
 function lookupBqmsForItem_(site, itemId) {
   const rows = readAll_(sheet_(usedMaterialsSheetName_(site)));
   const row = rows.find(r => String(r['자재코드']) === String(itemId));
-  return row ? (row['BQMS'] || '') : '';
+  return row ? fcodeOf_(row) : '';
 }
 
 // 출고 이력 한 줄을 기록한다 (Setup.gs 헤더와 반드시 일치해야 함).
@@ -2536,12 +2905,14 @@ function logTransaction_(site, t) {
     '거래코드': txId,
     '시간': Utilities.formatDate(now, 'Asia/Seoul', 'HH:mm:ss'),
     'S/N관리여부': '',
-    'BQMS': lookupBqmsForItem_(site, t.itemId),
+    [FCODE_HEADER]: lookupBqmsForItem_(site, t.itemId),
+    [LEGACY_FCODE_HEADER]: lookupBqmsForItem_(site, t.itemId),
     'S/N': '',
     '수량': t.quantity,
     '층': '1층',
     '라인구매번호': t.lineOrderNo || ''
   });
+  return txId;
 }
 
 // 출고 시트도 컬럼명이 한글이라, 이력 화면이 공통으로 쓰는 영문 필드명으로 맞춰준다.
@@ -2781,7 +3152,7 @@ function isTxExcludedSafetyItem_(code, equipment) {
 
 function transactionDownloadRow_(r, snCodes) {
   return {
-    bqms: r['BQMS'] || '',
+    bqms: fcodeOf_(r),
     sn: r['S/N'] || '',
     qty: Number(r['수량']) || 0,
     zone: r['라인'] || '',

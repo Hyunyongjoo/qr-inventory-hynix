@@ -26,7 +26,7 @@ function setupSpreadsheet() {
 
   SITES.forEach(site => {
     createSheetIfMissing_(ss, site + '_구매발주및입고', [
-      '구매요청번호', '요청일자', '신청자', '라인', 'BQMS', '자재코드',
+      '구매요청번호', '요청일자', '신청자', '라인', 'F CODE', '자재코드',
       '자재명', '규격', '필요일자', '요청수량', '현재고수량', '재고사용(O,X)',
       '누적입고수량', '잔여수량', '입고여부', '최종입고일', '라인구매번호',
       '누적출고수량', '출고여부', '최종출고일', '비고', '특이사항1', '특이사항2'
@@ -34,7 +34,7 @@ function setupSpreadsheet() {
 
     createSheetIfMissing_(ss, site + '_출고', [
       '출고일자', '라인', '자재코드', '자재명', '규격', '단위',
-      '출고수량', '담당자', '거래코드', '시간', 'S/N관리여부', 'BQMS', 'S/N', '수량', '라인', '층',
+      '출고수량', '담당자', '거래코드', '시간', 'S/N관리여부', 'F CODE', 'S/N', '수량', '라인', '층',
       '라인구매번호'
     ], [1]); // 출고일자
 
@@ -47,7 +47,7 @@ function setupSpreadsheet() {
     if (stockSheet) formatStockSheetNumberColumns_(stockSheet);
 
     createSheetIfMissing_(ss, site + '_사용자재', [
-      '자재코드', 'BQMS', '품명', '규격', '사용설비', '비고', '한글검색'
+      '자재코드', 'F CODE', '품명', '규격', '사용설비', '비고', '한글검색'
     ], []);
 
     createSheetIfMissing_(ss, site + '_반납', [
@@ -57,7 +57,7 @@ function setupSpreadsheet() {
     // 세트(묶음) 자재 구성표: 구매요청 화면에서 "*** 세트명"을 선택하면 이 시트에서
     // 세트명이 일치하는 행들을 찾아 구매발주및입고 시트에 구성 자재별로 나눠 등록한다.
     createSheetIfMissing_(ss, site + '_묶음자재', [
-      '세트명', '자재코드', 'BQMS', '품명', '규격', '수량'
+      '세트명', '자재코드', 'F CODE', '품명', '규격', '수량'
     ], []);
   });
 
@@ -81,7 +81,7 @@ function setupSpreadsheet() {
   });
 
   // 세트(묶음자재) 기능과 [사이트]_묶음자재 시트 구조는 그대로 둔다. 삼성용 세트 시드(TRITON 등)는 넣지 않는다.
-  // TODO(인터뷰): 하이닉스 세트 자재가 있으면 [사이트]_묶음자재 / [사이트]_사용자재 시트에 직접 업로드한다.
+  // TODO(세트자재): 하이닉스 세트 자재 구성 목록을 받으면 [사이트]_묶음자재 / [사이트]_사용자재 시트에 직접 업로드한다.
 
   // 구매유형 조건표 · 유형제안규칙 시트 (없거나 비어 있을 때만 채움)
   setupPurchaseTypeSheet();
@@ -89,13 +89,11 @@ function setupSpreadsheet() {
   // 매월 1일 00시에 현재고를 "YY-MM-DD 재고"(생성일) 열로 기록하는 스냅샷 트리거 (이전 롤오버 트리거는 제거됨)
   setupMonthlySnapshotTrigger();
 
-  // 샘플 로그인 PIN (Users 시트가 비어있을 때만 채워 넣음)
-  const userSheet = ss.getSheetByName('Users');
-  if (userSheet.getLastRow() < 2) {
-    userSheet.getRange(2, 1, 1, 3).setValues([
-      ['1234', '관리자', '관리자']
-    ]);
-  }
+  // 세정/수리 버튼 항목 시트 (없거나 비어 있을 때만 초기 항목을 채움)
+  setupQuickItemSheet_(ss);
+
+  // 사용자(PIN)는 코드에 넣지 않는다(저장소가 public). Users 시트에 직접 입력한다.
+  // PIN 열은 서식을 '일반 텍스트'로 바꾼 뒤 입력해야 앞자리 0이 사라지지 않는다.
 
   // 기본 시트(Sheet1) 정리 (다른 시트가 이미 준비된 경우에만)
   const defaultSheet = ss.getSheetByName('Sheet1');
@@ -105,6 +103,78 @@ function setupSpreadsheet() {
 
   SpreadsheetApp.flush();
   Logger.log('설정 완료: Items, Users, 사이트별(이천/청주/용인) 구매발주및입고·출고·재고·사용자재·반납·묶음자재 시트 + 사이트이관 시트가 준비되었습니다. (데이터가 있는 기존 시트는 변경하지 않았습니다)');
+}
+
+// ------------------------- 세정수리항목 -------------------------
+// 구매 메뉴 [세정]/[수리] 화면의 항목 버튼(Code.gs listQuickItems_). 열: 사이트 | 구분 | 버튼명 | 자재코드 | 순서 | 사용
+// 자재코드가 그 사이트 사용자재 시트에 없으면 화면에서 버튼이 비활성으로 보인다.
+const QUICK_ITEM_SEED_BASE = [
+  ['세정', 'COOLING CHAMBER(L)', '9379-102-520', 1],
+  ['세정', 'COOLING CHAMBER(R)', '9379-102-530', 2],
+  ['세정', 'COOLING TRAP', '9379-102-540', 3],
+  ['수리', 'Cooling Chamber 피팅', '9379-135-260', 1],
+  ['수리', 'PPS 15kW 가로형', '1197-100-020', 2],
+  ['수리', 'PPS 20kW 세로형', '1197-900-960', 3]
+];
+const QUICK_ITEM_SEED_SITES = ['이천', '청주'];
+
+// 세정수리항목 시트를 만든다. 없으면 만들고, 데이터가 없을 때만 초기 항목을 넣는다(있으면 그대로 둔다).
+function setupQuickItemSheet_(ss) {
+  const book = ss || SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = book.getSheetByName(QUICK_ITEM_SHEET_NAME);
+  if (!sheet) sheet = book.insertSheet(QUICK_ITEM_SHEET_NAME);
+  if (sheet.getLastRow() >= 2) return '세정수리항목 시트에 이미 데이터가 있어 그대로 두었습니다.';
+  sheet.clear();
+  writeSheetHeader_(sheet, QUICK_ITEM_HEADERS, []);
+  const rows = [];
+  QUICK_ITEM_SEED_SITES.forEach(site => {
+    QUICK_ITEM_SEED_BASE.forEach(b => rows.push([site, b[0], b[1], b[2], b[3], 'Y']));
+  });
+  // 자재코드가 날짜/숫자로 바뀌지 않도록 일반 텍스트 서식으로 쓴다.
+  sheet.getRange(2, 1, rows.length, QUICK_ITEM_HEADERS.length).setNumberFormat('@').setValues(rows);
+  return '세정수리항목 시트: 초기 항목 ' + rows.length + '개 입력';
+}
+
+function setupQuickItemSheetFromMenu() {
+  SpreadsheetApp.getUi().alert(setupQuickItemSheet_());
+}
+
+// ------------------------- BQMS → F CODE 헤더 이름 바꾸기 (1회용) -------------------------
+// 하이닉스는 BQMS 대신 'F CODE'라는 명칭을 쓴다. 이미 만들어진 사이트별 구매발주및입고/출고/사용자재/묶음자재
+// 시트 1행에서 'BQMS'(띄어쓰기·대소문자 무시) 헤더 셀만 'F CODE'로 바꾼다. 데이터·열 위치는 그대로.
+// 여러 번 실행해도 안전하다(이미 바뀐 시트는 건너뜀). "자재관리 > BQMS → F CODE 헤더 바꾸기" 메뉴 / 편집기에서 실행.
+function renameBqmsToFCode() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lines = [];
+  const lock = scriptLock_();
+  lock.waitLock(60000);
+  try {
+    SITES.forEach(site => {
+      [poInSheetName_(site), txSheetName_(site), usedMaterialsSheetName_(site), bundledMaterialsSheetName_(site)].forEach(name => {
+        const sheet = ss.getSheetByName(name);
+        if (!sheet) { lines.push(name + ': 시트 없음'); return; }
+        const lastCol = sheet.getLastColumn();
+        if (!lastCol) { lines.push(name + ': 헤더 없음'); return; }
+        const heads = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+        let changed = 0;
+        heads.forEach((h, i) => {
+          if (normalizeHeader_(h) === normalizeHeader_(LEGACY_FCODE_HEADER)) {
+            sheet.getRange(1, i + 1).setValue(FCODE_HEADER);
+            changed++;
+          }
+        });
+        const hasF = heads.some(h => normalizeHeader_(h) === normalizeHeader_(FCODE_HEADER));
+        lines.push(name + ': ' + (changed ? changed + '칸 변경' : hasF ? '이미 F CODE' : 'BQMS 열 없음'));
+      });
+    });
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  const msg = 'BQMS → F CODE 헤더 바꾸기 결과\n\n' + lines.join('\n');
+  Logger.log(msg);
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { /* 편집기 실행 */ }
+  return msg;
 }
 
 /**
@@ -472,7 +542,7 @@ function runOutboundOverAudit_() {
     if (!ss.getSheetByName(poInSheetName_(site))) return;
     readAll_(sheet_(poInSheetName_(site))).forEach(r => {
       const shipped = Number(r['누적출고수량']) || 0;
-      if (shipped <= 0) return;
+      if (shipped <= 0 || isReplenishRow_(r)) return;
       const isSafety = isSafetyStockRow_(r);
       const limit = isSafety ? 0 : outboundLimitQty_(r);
       if (shipped <= limit) return;
@@ -618,6 +688,9 @@ function onOpen() {
     .addItem('특이사항 단어 규칙 정리(백업 후)', 'applyNoteWordRulesFromMenu')
     .addItem('ERP 등록중 → 대기 되돌리기', 'resetErpRunningFromMenu')
     .addSeparator()
+    .addItem('BQMS → F CODE 헤더 바꾸기(1회)', 'renameBqmsToFCode')
+    .addItem('세정수리항목 시트 만들기', 'setupQuickItemSheetFromMenu')
+    .addSeparator()
     .addItem('출고 자동등록 준비(조건 시트·출고번호 열)', 'setupOutAutomationFromMenu')
     .addItem('출고 시작일 이전 행 수동등록 표시', 'markOutManualBeforeStartFromMenu')
     .addToUi();
@@ -644,18 +717,35 @@ function onEdit(e) {
 // 구매유형 조건표. 열 순서는 아래 PURCHASE_TYPE_SEED_COLUMNS이고,
 // 나머지 열은 buildPurchaseTypeSeedObjects_가 채운다:
 //  설비구분=SCRUBBER, 사용=Y, 등록단위=주간묶음(PURCHASE_TYPE_WEEKLY_CODES)/건별, 입력항목=명칭템플릿에 {PART}가 있으면 PART.
-// TODO(인터뷰): 하이닉스 사이트별 구매유형(유형코드·명칭·원인부서·사유 등)을 인터뷰 후 채운다.
-//   지금은 사이트별 '유상 일반' 임시 1행씩만 있다. 'TODO'로 적힌 값은 ERP 등록 전에 반드시 바꿔야 한다.
+// 하이닉스 구매유형 조건표(프로젝트 문서 정리 결과). 공통: 설비구분 SCRUBBER, 원인부서 하이닉스팀,
+// 기타요청사유 = 명칭과 동일, 라인분리 N. 명칭의 날짜는 등록일 YYMMDD 6자리({YYMMDD}, Erp.gs erpTemplateValues_).
+// 이천 명칭은 "[SCR] 이천 하이닉스 …", 청주 명칭은 "[SCR]청주 하이닉스 …"([SCR] 뒤 띄어쓰기 없음). 용인은 아직 비활성이라 유형 없음.
+// TODO(인터뷰): 유무상/유무상상세 값이 정해지지 않아 '확인필요'로 둔다 — 이 값이면 ERP 등록이 막힌다(PURCHASE_TYPE_REQUIRED_FIELDS).
+//   값이 정해지면 구매유형 시트에서 직접 채운다.
+// TODO(인터뷰): KEY-FOUNDRY 건 유형, 긴급 건 명칭 표기([긴급] 접두어 여부).
 const PURCHASE_TYPE_SEED_COLUMNS = [
   '사이트', '유형코드', '구매유형', '기본값', '용도', '유무상', '유무상상세', '원인부서', '사유1', '사유2',
   '기타요청사유', '명칭템플릿', '라인분리'
 ];
-// TODO(인터뷰): 주간 묶음 등록 유형 코드(삼성용 예: 주차별 CS무상). 지금은 없음.
+// 주간 묶음 등록 유형 코드(삼성용 예: 주차별 CS무상). 하이닉스는 없음.
 const PURCHASE_TYPE_WEEKLY_CODES = [];
+const HX_TBD = '확인필요';
+const HX_DEPT = '하이닉스팀';
+const HX_SAME = '{명칭과 동일}';
+const HX_CONSUMABLE = '소모성자재(볼트,장갑,가스,포장지 등)';
 const PURCHASE_TYPE_SEED_ROWS = [
-  ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', '유상', 'FIELD 유상자재', 'TODO', 'CS유상', '고객판매', '{명칭과 동일}', '[SCR] 하이닉스 이천 유상자재({라인} {PART})', 'Y'],
-  ['청주', 'C-01', '유상 일반', 'Y', 'A/S자재', '유상', 'FIELD 유상자재', 'TODO', 'CS유상', '고객판매', '{명칭과 동일}', '[SCR] 하이닉스 청주 유상자재({라인} {PART})', 'Y'],
-  ['용인', 'Y-01', '유상 일반', 'Y', 'A/S자재', '유상', 'FIELD 유상자재', 'TODO', 'CS유상', '고객판매', '{명칭과 동일}', '[SCR] 하이닉스 용인 유상자재({라인} {PART})', 'Y']
+  ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 유상자재', 'N'],
+  ['이천', 'I-02', '유상 세정', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 세정품목 발주', 'N'],
+  ['이천', 'I-03', '유상 수리', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 수리품목 발주', 'N'],
+  ['이천', 'I-04', '무상 소모품', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} 소모품', 'N'],
+  ['이천', 'I-05', '환경안전용품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR] 이천 하이닉스 환경안전용품 {YYMMDD} {PART}', 'N'],
+  ['이천', 'I-06', '환경안전 소모품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
+  ['이천', 'I-07', 'CS무상', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS귀책 무상', '설비 WTY OUT 고장 대응', HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
+  ['청주', 'C-01', '유상 일반', 'Y', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART}', 'N'],
+  ['청주', 'C-02', '유상 수리', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 수리', 'N'],
+  ['청주', 'C-03', '유상 세정', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 세정', 'N'],
+  ['청주', 'C-04', '환경안전용품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR]청주 하이닉스 환경안전용품 {YYMMDD}', 'N'],
+  ['청주', 'C-05', 'CS무상 (W/I)', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS귀책 무상', '설비 WTY IN 고장 대응', HX_SAME, '[SCR]청주 하이닉스 무상 {YYMMDD} {PART}', 'N']
 ];
 
 // 조건표 행을 { 열이름: 값 } 객체로 만든다(PURCHASE_TYPE_HEADERS의 모든 열 포함).
@@ -736,7 +826,7 @@ function uniqueSheetName_(ss, base) {
  * 구매유형 조건표 교체:
  *  1) 현재 구매유형 시트를 '구매유형_백업_YYYYMMDD'로 복사
  *  2) 데이터 행을 조건표(PURCHASE_TYPE_SEED_ROWS)로 모두 바꿈(기존 열 유지, 원인부서/기타요청사유/라인분리는 맨 오른쪽에 추가)
- *  3) 유형제안규칙 시트가 없거나 비어 있으면 초기 규칙 입력
+ *  3) 유형제안규칙 시트를 '유형제안규칙_백업_YYYYMMDD'로 복사한 뒤 초기 규칙(PROPOSAL_RULE_SEED_ROWS)으로 교체
  *  4) 사이트별 구매발주및입고에서 ERP상태 빈값/실패이고 구매유형코드가 삭제된 코드인 행을 다시 제안(유형상태=제안)
  */
 function applyPurchaseTypeTable_() {
@@ -754,7 +844,14 @@ function applyPurchaseTypeTable_() {
       sheet = ss.insertSheet(PURCHASE_TYPE_SHEET_NAME);
     }
     lines.push('구매유형 시트 교체: ' + writePurchaseTypeRows_(sheet) + '개 유형');
-    lines.push(setupProposalRuleSheet_(false));
+    // 유형제안규칙도 조건표와 짝이 맞아야 하므로(유형코드가 바뀜) 백업 후 초기 규칙으로 바꾼다.
+    const ruleSheet = ss.getSheetByName(PROPOSAL_RULE_SHEET_NAME);
+    if (ruleSheet && ruleSheet.getLastRow() >= 2) {
+      const ruleBackup = uniqueSheetName_(ss, PROPOSAL_RULE_SHEET_NAME + '_백업_' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyyMMdd'));
+      ruleSheet.copyTo(ss).setName(ruleBackup);
+      lines.push('백업: ' + ruleBackup);
+    }
+    lines.push(setupProposalRuleSheet_(true));
     SpreadsheetApp.flush();
     clearPurchaseTypeCache_();
     clearProposalRuleCache_();
@@ -780,7 +877,7 @@ function applyPurchaseTypeTableFromMenu() {
   const ui = SpreadsheetApp.getUi();
   const answer = ui.alert('구매유형 조건표 교체',
     '현재 구매유형 시트를 백업한 뒤 코드에 들어 있는 조건표(' + PURCHASE_TYPE_SEED_ROWS.length +
-    '개 유형)로 바꿉니다. 조건표에 없는 유형은 삭제되고, 그 유형이 지정된 미등록 구매 행은 다시 제안됩니다. 계속할까요?',
+    '개 유형)로 바꿉니다. 유형제안규칙 시트도 백업 후 코드의 초기 규칙으로 바뀝니다. 조건표에 없는 유형은 삭제되고, 그 유형이 지정된 미등록 구매 행은 다시 제안됩니다. 계속할까요?',
     ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
   ui.alert(applyPurchaseTypeTable_());

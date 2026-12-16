@@ -11,12 +11,18 @@
   const DEBUG_QR = true;
   // SK하이닉스 사이트. 서버(Code.gs SITES/ZONES)와 같아야 한다.
   const SITES = ['이천', '청주', '용인'];
-  // TODO(인터뷰): 사이트별 라인 목록은 임시값. 인터뷰 후 Code.gs ZONES와 함께 확정한다.
+  // 하이닉스는 구매·출고 모두 라인 구분이 없다(라인 선택 화면/입력칸 없음, 시트 라인 열은 빈칸). Code.gs ZONES와 같게.
   const ZONES = {
-    '이천': ['M10', 'M14', 'M16'],
-    '청주': ['M11', 'M12', 'M15'],
-    '용인': ['Y1']
+    '이천': [],
+    '청주': [],
+    '용인': []
   };
+  // 구매경로(서버 Code.gs ROUTE_*와 같은 값). 출고보충 = 출고 시 자동으로 만든 구매 행.
+  const ROUTE_REPLENISH = '출고보충';
+  const ROUTE_CLEANING = '세정';
+  const ROUTE_REPAIR = '수리';
+  // 안전재고구매는 하이닉스에서 쓰지 않는다. 코드는 남겨 두고 버튼·필터만 끈다(true로 바꾸면 다시 보인다).
+  const SAFETY_STOCK_ENABLED = false;
   // "건별 출고" 모드(출고 방식 선택 화면)를 쓰는 사이트. 삼성용에서는 기흥 전용이었다.
   // 여기에 없는 사이트는 출고 시 라인 선택 후 바로 라인별 출고 스캔으로 간다.
   // TODO(인터뷰): 하이닉스에서 건별 출고가 필요한 사이트가 있으면 추가. 지금은 적용 사이트 없음.
@@ -40,6 +46,10 @@
     currentView: null,
     hasOpenPo: false,
     currentPurchaseItem: null,
+    // 구매 종류: 'general'(일반 구매) / '세정' / '수리' / 'safetySupply'(안전용품구매) / 'safetyStock'(꺼 둠)
+    purchaseKind: 'general',
+    quickItems: [],
+    outSearchRows: [],
     purchaseCart: [],
     purchaseSearchRows: [],
     purchaseSelectedIdx: new Set(),
@@ -333,10 +343,15 @@
 
   function startTransactionFlow(type) {
     state.scanType = type;
-    if (type === 'OUT' || type === 'PURCHASE') {
+    if (type === 'PURCHASE') {
+      // 구매 종류 선택 화면(라인 선택 화면 자리): [일반 구매] [세정] [수리] [안전용품구매]
       state.scanZone = null;
       switchView('line');
       renderLineButtons();
+    } else if (type === 'OUT') {
+      // 하이닉스는 출고 라인 구분이 없어 바로 출고 화면으로 간다(라인 값은 빈칸).
+      state.scanZone = '';
+      goToScan();
     } else if (type === 'RETURN') {
       goToReturn();
     } else if (type === 'TRANSFER') {
@@ -352,32 +367,28 @@
     $('#line-back-btn').addEventListener('click', () => switchView('actions'));
   }
 
+  // 구매 종류 선택 화면(view-line을 그대로 쓴다). 라인 버튼 대신 구매 종류 버튼을 이 순서로 보여 준다:
+  // [일반 구매] [세정] [수리] [안전용품구매] (+ 안전재고구매: SAFETY_STOCK_ENABLED일 때 관리자/자재담당자만)
   function renderLineButtons() {
-    $('#line-view-title').textContent = state.scanType === 'PURCHASE'
-      ? '구매요청할 라인을 선택하세요'
-      : '출고할 라인을 선택하세요';
+    $('#line-view-title').textContent = '구매 종류를 선택하세요';
     const grid = $('#line-grid');
-    const zones = ZONES[state.site] || [];
-    let html = zones.map((z) => `<button class="site-btn" data-zone="${escapeHtml(z)}">${escapeHtml(z)}</button>`).join('');
-    // 구매요청 흐름에서만 라인 목록 끝에 "안전용품구매"(모든 역할) → "안전재고구매"(관리자/자재담당자만)
-    // 순서로 버튼을 추가한다.
-    if (state.scanType === 'PURCHASE') {
-      html += `<button class="site-btn site-btn-safety" data-zone="${escapeHtml(SAFETY_SUPPLY_ZONE)}">안전용품구매</button>`;
-      if (canManageInbound()) {
-        html += `<button class="site-btn site-btn-safety" data-zone="${escapeHtml(SAFETY_STOCK_ZONE)}">안전재고구매</button>`;
-      }
+    const kinds = [
+      { kind: 'general', label: '일반 구매', zone: '' },
+      { kind: ROUTE_CLEANING, label: '세정', zone: '' },
+      { kind: ROUTE_REPAIR, label: '수리', zone: '' },
+      { kind: 'safetySupply', label: '안전용품구매', zone: SAFETY_SUPPLY_ZONE, cls: ' site-btn-safety' }
+    ];
+    if (SAFETY_STOCK_ENABLED && canManageInbound()) {
+      kinds.push({ kind: 'safetyStock', label: '안전재고구매', zone: SAFETY_STOCK_ZONE, cls: ' site-btn-safety' });
     }
-    grid.innerHTML = html;
+    grid.innerHTML = kinds.map((k) =>
+      `<button class="site-btn${k.cls || ''}" data-kind="${escapeHtml(k.kind)}">${escapeHtml(k.label)}</button>`).join('');
     $$('.site-btn', grid).forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.scanZone = btn.dataset.zone;
-        if (state.scanType === 'PURCHASE') {
-          goToPurchase();
-        } else if (state.scanType === 'OUT' && PER_CASE_OUT_SITES.includes(state.site)) {
-          goToOutMode();
-        } else {
-          goToScan();
-        }
+        const k = kinds.find((x) => x.kind === btn.dataset.kind);
+        state.purchaseKind = k.kind;
+        state.scanZone = k.zone;
+        goToPurchase();
       });
     });
   }
@@ -419,9 +430,16 @@
 
   function updateScanContext() {
     const label = $('#scan-context-label');
-    label.textContent = state.scanType === 'OUT'
-      ? `${state.site} · ${state.scanZone} · 출고`
-      : `${state.site} · 입고`;
+    label.textContent = state.scanType === 'OUT' ? `${state.site} · 출고` : `${state.site} · 입고`;
+    // 출고 화면에만 자재 검색 목록(사용자재 기준, 세트 포함, 현재고 표시)을 보여 준다.
+    const isOut = state.scanType === 'OUT';
+    $('#out-search-section').classList.toggle('hidden', !isOut);
+    if (isOut) {
+      $('#out-search-input').value = '';
+      $('#out-spec-search-input').value = '';
+      $('#out-search-results').innerHTML = '';
+      state.outSearchRows = [];
+    }
   }
 
   // ------------------------- 내비게이션 -------------------------
@@ -629,11 +647,11 @@
       renderCart();
     });
     $('#cart-submit-btn').addEventListener('click', submitCart);
+    $('#out-search-input').addEventListener('input', debounce(searchOutMaterials, 300));
+    $('#out-spec-search-input').addEventListener('input', debounce(searchOutMaterials, 300));
     $('#scan-back-btn').addEventListener('click', () => {
       let target = 'actions';
-      if (state.scanType === 'OUT') {
-        target = PER_CASE_OUT_SITES.includes(state.site) ? 'out-mode' : 'line';
-      }
+      if (state.scanType === 'OUT' && PER_CASE_OUT_SITES.includes(state.site)) target = 'out-mode';
       switchView(target);
       // switchView는 사용자가 확인 취소 시 뷰를 바꾸지 않으므로, 실제로 이동했을 때만 Line 버튼을 다시 그림
       if (target === 'line' && state.currentView === 'line') {
@@ -898,7 +916,7 @@
           $('#manual-code-input').value = '';
           return;
         }
-        state.currentScanItem = result.item;
+        state.currentScanItem = Object.assign({}, result.item, { _stock: availableQty, _stockExempt: !!result.stockExempt });
         renderScanResultOut(result.item, availableQty);
         debugSetLookup(`조회 성공: ${result.item.ItemName} (${result.item.ItemID}), 현재고 ${availableQty}`);
         if (DEBUG_QR) toast(`조회 결과: ${result.item.ItemName} (${result.item.ItemID}) 발견`, 'success');
@@ -945,13 +963,17 @@
     $('#scan-result-card').classList.remove('hidden');
     $('#scan-item-title').classList.add('hidden');
     $('#scan-item-info-in').classList.remove('hidden');
-    $('#in-item-code').textContent = item.ItemID;
+    $('#in-item-code').textContent = item.isSet ? '세트' : item.ItemID;
     $('#in-item-name').textContent = item.ItemName;
-    $('#in-item-spec').textContent = item.Spec || '-';
+    $('#in-item-spec').textContent = item.isSet
+      ? (item.components || []).map((c) => `${c.itemName || c.itemId} ×${c.perSet}`).join(', ')
+      : (item.Spec || '-');
     $('#in-item-stock-row').classList.remove('hidden');
-    $('#in-item-stock').textContent = isEnvSafetyCode_(item.ItemID)
-      ? '재고 관리 제외(환경안전용품)'
-      : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}`;
+    $('#in-item-stock').textContent = item.isSet
+      ? (item.maxSets == null ? '재고 관리 제외' : `최대 ${Number(item.maxSets).toLocaleString()}세트 출고 가능`)
+      : isEnvSafetyCode_(item.ItemID)
+        ? '재고 관리 제외(환경안전용품)'
+        : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}`;
 
     $('#scan-quantity').value = '';
     $('#scan-quantity').disabled = false;
@@ -1030,24 +1052,137 @@
       toast('올바른 수량을 입력하세요.', 'error');
       return;
     }
-    if (state.scanType === 'OUT' && !state.scanZone) {
-      toast('출고 라인을 선택하세요.', 'error');
-      return;
-    }
-
     const item = state.currentScanItem;
-    state.cart.push({
+    const entry = {
       uid: 'c' + Date.now() + Math.floor(Math.random() * 1000),
-      itemId: item.ItemID,
+      itemId: item.isSet ? '' : item.ItemID,
       itemName: item.ItemName,
       spec: item.Spec,
       unit: item.Unit,
       quantity,
-      zone: state.scanType === 'OUT' ? state.scanZone : ''
-    });
+      zone: '',
+      isSet: !!item.isSet,
+      setName: item.isSet ? item.setName : '',
+      components: item.components || [],
+      stock: item._stock,
+      stockExempt: !!item._stockExempt
+    };
+    // 출고: 담은 목록 전체(같은 자재 여러 줄, 세트 구성 자재 포함)의 합계가 현재고를 넘으면 담지 않는다
+    // (서버 stockOut_도 다시 검증한다).
+    if (state.scanType === 'OUT') {
+      const shortMsg = outCartShortage_(state.cart.concat([entry]));
+      if (shortMsg) {
+        toast(shortMsg, 'error');
+        return;
+      }
+    }
+    state.cart.push(entry);
     renderCart();
     toast(`${item.ItemName} 담았습니다.`, 'success');
     resetScanCard();
+  }
+
+  // 출고 담은 목록의 자재별 필요 수량 합계가 현재고를 넘는 자재가 있으면 안내 문구, 없으면 ''.
+  // 세트는 구성 자재별(세트당 수량 × 세트 수)로 풀어 같은 자재의 낱개 출고와 합친다. 재고 관리 제외 품목은 검사하지 않는다.
+  function outCartShortage_(entries) {
+    const need = new Map();
+    const add = (code, name, qty, stock, exempt) => {
+      if (exempt || stock == null) return;
+      const key = String(code).replace(/\s+/g, '').toUpperCase();
+      const cur = need.get(key) || { code, name, qty: 0, stock };
+      cur.qty += qty;
+      need.set(key, cur);
+    };
+    entries.forEach((c) => {
+      if (c.isSet) {
+        (c.components || []).forEach((comp) => add(comp.itemId, comp.itemName, comp.perSet * c.quantity, comp.stock, comp.stockExempt));
+      } else {
+        add(c.itemId, c.itemName, c.quantity, c.stock, c.stockExempt || isEnvSafetyCode_(c.itemId));
+      }
+    });
+    const short = [...need.values()].filter((n) => n.qty > n.stock);
+    if (!short.length) return '';
+    return '재고 부족: ' + short.map((n) => `${n.name || n.code} 현재고 ${n.stock}, 담은 합계 ${n.qty}`).join(' / ');
+  }
+
+  // 출고 화면 자재 검색 목록(사용자재 기준, 세트 포함). 현재고 0(세트는 구성 자재 부족)이면 "재고 없음"으로 선택 불가.
+  async function searchOutMaterials() {
+    const q = $('#out-search-input').value.trim();
+    const specQ = $('#out-spec-search-input').value.trim();
+    const resultsEl = $('#out-search-results');
+    state.outSearchRows = [];
+    if (!q && !specQ) {
+      resultsEl.innerHTML = '';
+      return;
+    }
+    resultsEl.innerHTML = `<div class="empty-state">검색 중...</div>`;
+    try {
+      const site = state.site;
+      const rows = await Api.get('searchOutMaterials', { site, query: q, specQuery: specQ });
+      if (state.site !== site || state.currentView !== 'scan' || state.scanType !== 'OUT') return;
+      state.outSearchRows = rows;
+      renderOutSearchList(rows);
+    } catch (err) {
+      renderApiError_(resultsEl, err, searchOutMaterials);
+    }
+  }
+
+  function outRowAvailable_(m) {
+    if (m.isSet) return !m.error && (m.maxSets == null || m.maxSets > 0);
+    return m.stockExempt || Number(m.stock) > 0;
+  }
+
+  function renderOutSearchList(rows) {
+    const resultsEl = $('#out-search-results');
+    if (!rows.length) {
+      resultsEl.innerHTML = `<div class="empty-state">검색 결과가 없습니다.</div>`;
+      return;
+    }
+    resultsEl.innerHTML = rows.map((m, i) => {
+      const ok = outRowAvailable_(m);
+      let stockText;
+      if (m.isSet) {
+        stockText = m.error ? escapeHtml(m.error)
+          : (m.maxSets == null ? '재고 관리 제외' : (m.maxSets > 0 ? `최대 ${m.maxSets}세트` : '재고 없음'));
+      } else {
+        stockText = m.stockExempt ? '재고 관리 제외' : (Number(m.stock) > 0 ? `현재고 ${Number(m.stock).toLocaleString()}` : '재고 없음');
+      }
+      const shortage = m.isSet && !m.error && m.shortage && m.shortage.length
+        ? `<span class="cart-error-msg">부족: ${escapeHtml(m.shortage.join(', '))}</span>` : '';
+      return `
+        <div class="item-row out-search-row${ok ? '' : ' is-disabled'}" data-idx="${i}" ${ok ? '' : 'aria-disabled="true"'}>
+          <div class="row-main">
+            <span class="primary">${escapeHtml(m.itemName)}</span>
+            <span class="secondary">${m.isSet ? '세트' : escapeHtml(m.itemId)}${m.bqms ? ' · ' + escapeHtml(m.bqms) : ''}${m.spec ? ' · ' + escapeHtml(m.spec) : ''}</span>
+            ${shortage}
+          </div>
+          <span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>
+        </div>
+      `;
+    }).join('');
+    $$('.out-search-row', resultsEl).forEach((row) => {
+      row.addEventListener('click', () => {
+        const m = rows[Number(row.dataset.idx)];
+        if (!outRowAvailable_(m)) {
+          toast(m.isSet && m.shortage && m.shortage.length
+            ? `재고 부족으로 세트를 출고할 수 없습니다: ${m.shortage.join(', ')}`
+            : `${m.itemName}: 재고가 없습니다.`, 'error');
+          return;
+        }
+        selectOutMaterial(m);
+      });
+    });
+  }
+
+  function selectOutMaterial(m) {
+    const item = m.isSet
+      ? { isSet: true, setName: m.setName, ItemID: '', ItemName: m.itemName, Spec: '', Unit: '세트',
+          components: m.components || [], maxSets: m.maxSets }
+      : { ItemID: m.itemId, ItemName: m.itemName, Spec: m.spec, Unit: m.unit || '',
+          _stock: m.stockExempt ? null : Number(m.stock) || 0, _stockExempt: !!m.stockExempt };
+    state.currentScanItem = item;
+    renderScanResultOut(item, m.stock);
+    $('#out-search-results').innerHTML = '';
   }
 
   // 자재 정보 화면만 초기화하고 다음 스캔 대기 상태로 복귀 (담은 목록에는 추가하지 않음)
@@ -1078,7 +1213,7 @@
       <div class="cart-row${c.error ? ' cart-row-error' : ''}" data-uid="${c.uid}">
         <div class="row-main">
           <span class="primary">${escapeHtml(c.itemName)}${c.spec ? ' / ' + escapeHtml(c.spec) : ''}</span>
-          <span class="secondary">${escapeHtml(c.itemId)} · 수량 ${Number(c.quantity).toLocaleString()}${escapeHtml(c.unit || '')}</span>
+          <span class="secondary">${c.isSet ? '세트' : escapeHtml(c.itemId)} · 수량 ${Number(c.quantity).toLocaleString()}${escapeHtml(c.unit || '')}</span>
           ${c.error ? `<span class="cart-error-msg">${escapeHtml(c.error)}</span>` : ''}
         </div>
         <button class="cart-delete-btn" data-uid="${c.uid}" aria-label="삭제">🗑️</button>
@@ -1144,7 +1279,10 @@
         // (서버에 이미 반영됐는데 응답만 실패한 경우 재시도가 이중 반영되지 않도록).
         if (!c.requestId) c.requestId = Api.newRequestId();
         const payload = { itemId: c.itemId, site: state.site, quantity: c.quantity, pin: state.user.pin, requestId: c.requestId };
-        if (state.scanType === 'OUT') payload.zone = c.zone;
+        if (state.scanType === 'OUT' && c.isSet) {
+          payload.setName = c.setName;
+          payload.itemName = c.itemName;
+        }
 
         const result = await Api.postWithQueue(action, payload);
         if (result.queued) {
@@ -1154,6 +1292,9 @@
           if (state.scanType === 'IN' && result.data) {
             const breakdown = formatReceiptBreakdown(c.itemName, result.data);
             if (breakdown) toast(breakdown, 'success');
+          }
+          if (state.scanType === 'OUT' && result.data && result.data.replenishError) {
+            toast(`${c.itemName}: 출고는 완료됐지만 출고보충 구매 등록 실패 - 관리자에게 알려주세요`, 'error');
           }
         }
         finishedUids.push(c.uid);
@@ -1214,21 +1355,85 @@
     $('#purchase-note1').value = '';
     $('#purchase-note2').value = '';
     switchView('purchase');
-    const zoneLabel = state.scanZone === SAFETY_STOCK_ZONE ? '안전재고구매'
+    const kindLabel = state.scanZone === SAFETY_STOCK_ZONE ? '안전재고구매'
       : state.scanZone === SAFETY_SUPPLY_ZONE ? '안전용품구매'
-      : state.scanZone;
-    $('#purchase-context-label').textContent = `${state.site} · ${zoneLabel} · 구매요청`;
+      : isQuickPurchase() ? state.purchaseKind
+      : '일반 구매';
+    $('#purchase-context-label').textContent = `${state.site} · ${kindLabel} · 구매요청`;
+    // [세정]/[수리] 화면은 자재 검색 대신 세정수리항목 시트의 항목 버튼을 보여 준다.
+    const quick = isQuickPurchase();
+    $('#purchase-search-input').classList.toggle('hidden', quick);
+    $('#purchase-spec-search-input').classList.toggle('hidden', quick);
+    $('#purchase-search-results').classList.toggle('hidden', quick);
+    $('#purchase-quick-section').classList.toggle('hidden', !quick);
+    if (quick) loadQuickItems();
     renderPurchaseCart();
     renderPurchaseBulkUI();
     // 안전용품은 대상 자재가 한정돼 있으므로 진입하자마자 전체 목록을 보여준다.
     if (isSafetySupplyPurchase()) searchMaterials();
   }
 
+  function isQuickPurchase() {
+    return state.purchaseKind === ROUTE_CLEANING || state.purchaseKind === ROUTE_REPAIR;
+  }
+
+  // 세정수리항목 시트에서 이 사이트·구분의 항목 버튼을 읽어 그린다. 자재코드가 사용자재 시트에 없는 항목은 비활성.
+  async function loadQuickItems() {
+    const el = $('#purchase-quick-items');
+    const kind = state.purchaseKind;
+    state.quickItems = [];
+    el.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
+    try {
+      const items = await Api.get('quickItems', { site: state.site, kind });
+      if (state.purchaseKind !== kind || state.currentView !== 'purchase') return;
+      state.quickItems = items;
+      if (!items.length) {
+        el.innerHTML = `<div class="empty-state">등록된 항목이 없습니다. ('세정수리항목' 시트에 ${escapeHtml(kind)} 항목을 추가하세요)</div>`;
+        return;
+      }
+      el.innerHTML = `<div class="site-grid quick-item-grid">${items.map((it, i) => `
+        <button type="button" class="site-btn quick-item-btn${it.valid ? '' : ' is-disabled'}" data-idx="${i}" ${it.valid ? '' : 'aria-disabled="true"'}>
+          ${escapeHtml(it.label)}
+          <small class="quick-item-sub">${it.valid ? escapeHtml(it.itemId) : '사용자재에 없음'}</small>
+        </button>`).join('')}</div>
+        ${items.some((it) => !it.valid) ? `<p class="muted">회색 버튼은 자재코드가 ${escapeHtml(state.site)}_사용자재 시트에 없어 담을 수 없습니다.</p>` : ''}`;
+      $$('.quick-item-btn', el).forEach((btn) => {
+        btn.addEventListener('click', () => addQuickItemToCart(state.quickItems[Number(btn.dataset.idx)]));
+      });
+    } catch (err) {
+      renderApiError_(el, err, loadQuickItems);
+    }
+  }
+
+  // 항목 버튼 한 번 = 담은 목록에 1개. 이미 담긴 자재면 같은 줄의 수량을 1 늘린다.
+  function addQuickItemToCart(it) {
+    if (!it) return;
+    if (!it.valid) {
+      toast(`${it.label}: ${it.reason || '사용자재 시트에 없는 자재코드입니다.'}`, 'error');
+      return;
+    }
+    const existing = state.purchaseCart.find((c) => c.itemId === it.itemId);
+    if (existing) {
+      existing.quantity = Number(existing.quantity) + 1;
+    } else {
+      state.purchaseCart.push({
+        uid: 'p' + Date.now() + Math.floor(Math.random() * 1000),
+        itemId: it.itemId,
+        bqms: it.bqms,
+        itemName: it.itemName || it.label,
+        spec: it.spec,
+        quantity: 1
+      });
+    }
+    renderPurchaseCart();
+    toast(`${it.label} ${existing ? existing.quantity : 1}개`, 'success');
+  }
+
   function isSafetySupplyPurchase() {
     return state.scanZone === SAFETY_SUPPLY_ZONE;
   }
 
-  // 품명 검색창(자재코드/BQMS/품명)과 규격 검색창은 AND 조건으로 함께 서버에 전달된다
+  // 품명 검색창(자재코드/F CODE/품명)과 규격 검색창은 AND 조건으로 함께 서버에 전달된다
   // (둘 다 입력하면 두 조건을 모두 만족하는 자재만 반환됨 — searchMaterials_ 참고).
   // 안전용품구매 화면은 scope=safetySupply로 안전용품 자재 안에서만, 그 외(라인/안전재고)는 안전용품을
   // 뺀 자재 안에서만 검색된다. 안전용품구매 화면은 검색어가 비어 있으면 안전용품 전체 목록을 보여준다.
@@ -1530,8 +1735,8 @@
 
   async function submitPurchaseCart() {
     if (!state.purchaseCart.length) return;
-    if (!state.site || !state.scanZone) {
-      toast('사이트/라인을 확인하세요.', 'error');
+    if (!state.site) {
+      toast('사이트를 확인하세요.', 'error');
       return;
     }
 
@@ -1543,6 +1748,8 @@
         zone: state.scanZone,
         safetyStock: state.scanZone === SAFETY_STOCK_ZONE,
         safetySupply: isSafetySupplyPurchase(),
+        // 세정/수리 화면이면 서버가 구매경로에 남겨 유상 세정/수리로 제안한다.
+        purchaseKind: isQuickPurchase() ? state.purchaseKind : '',
         pin: state.user.pin,
         requiredDate: $('#purchase-required-date').value,
         note1: $('#purchase-note1').value.trim(),
@@ -1856,6 +2063,8 @@
         toast('오프라인 상태입니다. 온라인 복귀 시 자동으로 등록됩니다.', '');
       } else {
         toast(`반납 ${state.returnCart.length}건이 처리되었습니다.`, 'success');
+        // 반납만큼 줄인 출고보충 구매 / 이미 판정돼 그대로 둔 분량 안내
+        ((result.data && result.data.messages) || []).forEach((m) => toast(m, ''));
       }
       state.returnCart = [];
       renderReturnCart();
@@ -3043,14 +3252,15 @@
   // 안전용품 옵션은 모든 역할에게(라인담당자도 안전용품구매를 하므로), 안전재고 옵션은
   // 관리자/자재담당자에게만 보인다 — 전체 라인(빈 값) 선택 시에는 서버가 라인으로 필터링하지
   // 않으므로 권한과 무관하게 안전재고/안전용품 건이 이미 포함되어 있다.
+  // 하이닉스: 라인 대신 '구분'(구매경로) 필터 — 출고보충/세정/수리/안전용품(+안전재고: 켜 둔 경우만).
   function populateInboundZoneOptions() {
     const sel = $('#inbound-zone-select');
     if (!sel) return;
     const zones = (ZONES[state.site] || []).slice();
-    zones.push(SAFETY_SUPPLY_ZONE);
-    if (canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
+    zones.push(ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
+    if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
     const current = sel.value;
-    sel.innerHTML = `<option value="">전체 라인</option>` +
+    sel.innerHTML = `<option value="">전체</option>` +
       zones.map((z) => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join('');
     sel.value = zones.includes(current) ? current : '';
   }
@@ -3139,7 +3349,7 @@
     } else if (state.inboundPurchaseReqFilter) {
       rows = rows.filter((r) => r.purchaseReqNo === state.inboundPurchaseReqFilter);
     } else if (state.inboundZoneFilter) {
-      rows = rows.filter((r) => r.zone === state.inboundZoneFilter);
+      rows = rows.filter((r) => (r.route || r.zone) === state.inboundZoneFilter);
     }
     return rows;
   }
@@ -3235,7 +3445,7 @@
       filterLabel = '구매요청번호';
       filterValue = state.inboundPurchaseReqFilter;
     } else if (state.inboundZoneFilter) {
-      filterLabel = '라인';
+      filterLabel = '구분';
       filterValue = state.inboundZoneFilter;
     }
 
@@ -3295,7 +3505,7 @@
         <table class="inbound-summary-table-el">
           <thead>
             <tr>
-              <th>라인</th>
+              <th>구분</th>
               <th>라인구매번호</th>
               <th>구매요청번호</th>
               <th>자재코드</th>
@@ -3309,9 +3519,9 @@
           <tbody>
             ${rows.map((r, i) => `
               <tr class="${i % 2 === 0 ? 'row-even' : 'row-odd'}">
-                <td>${r.zone
-                  ? `<button type="button" class="inbound-line-link" data-zone="${escapeHtml(r.zone)}">${escapeHtml(r.zone)}</button>`
-                  : '-'}</td>
+                <td>${(r.route || r.zone)
+                  ? `<button type="button" class="inbound-line-link" data-zone="${escapeHtml(r.route || r.zone)}">${escapeHtml(r.route || r.zone)}</button>`
+                  : '일반'}</td>
                 <td>${r.lineOrderNo
                   ? `<button type="button" class="inbound-line-link" data-line-order-no="${escapeHtml(r.lineOrderNo)}">${escapeHtml(r.lineOrderNo)}</button>`
                   : '-'}</td>
@@ -3380,7 +3590,9 @@
     // 안전재고 건: 라인 컬럼값이 "안전재고"인 요청. 재고사용/구매필요/구매보류/출고 버튼은 비활성화하고
     // 입고/수량변경/취소 버튼은 활성화한다(수량변경·취소는 안전재고 건이 구매대기 상태를 유지하므로
     // 기존 조건으로도 이미 열려 있다).
-    const isSafetyStock = String(r.zone || '').trim() === SAFETY_STOCK_ZONE;
+    const isSafetyStock = r.route === SAFETY_STOCK_ZONE || String(r.zone || '').trim() === SAFETY_STOCK_ZONE;
+    // 출고보충 건(출고 시 자동 등록): 이미 출고된 수량을 채우는 구매라 [출고] 버튼은 쓰지 않는다.
+    const isReplenish = !!r.replenish;
     // 입고 버튼은 구매완료(구매요청번호 등록) 상태 중 구매완료/부분입고일 때만 활성화한다.
     // 재고확인중/구매대기/구매보류/재고사용/입고완료/부분출고/출고완료는 모두 비활성화.
     // 단, 안전재고 건은 구매요청번호 없이(구매대기 상태) 바로 입고하므로, 잔여수량이 남아 있으면 활성화한다.
@@ -3395,7 +3607,7 @@
     // 재고사용(O)/부분입고/입고완료/부분출고는 활성화하고, 출고완료(전량 출고됨)와 안전재고 건은 비활성화한다.
     // 입고된 수량을 이미 다 출고한 건(출고 가능 수량 0)도 비활성화한다.
     const hasInboundQty = r.cumulativeQty > 0;
-    const canShipOut = !isSaving && !isSafetyStock && !r.outboundDone &&
+    const canShipOut = !isSaving && !isSafetyStock && !isReplenish && !r.outboundDone &&
       (stockUseUpper === 'O' || hasInboundQty) && shippableOf_(r) > 0;
 
     // "수정" 버튼: 입고완료/부분출고/출고완료 건에만 표시하고, 그 건이 확정된 당일(최종입고일/최종출고일)에만
@@ -3460,7 +3672,7 @@
       <div class="card inbound-card" data-row-index="${r.rowIndex}">
         <div class="inbound-card-meta">
           ${r.requestDate ? `<span>요청일자 ${formatPoDate(r.requestDate)}</span>` : ''}
-          ${r.zone ? `<span>· ${escapeHtml(r.zone)}</span>` : ''}
+          ${(r.route || r.zone) ? `<span>· ${escapeHtml(r.route || r.zone)}</span>` : ''}
           ${r.requester ? `<span>· ${escapeHtml(r.requester)}</span>` : ''}
         </div>
         <div class="inbound-card-top">
@@ -3579,7 +3791,7 @@
       ? updatedRow.lineOrderNo === state.inboundLineOrderFilter
       : (state.inboundPurchaseReqFilter
         ? updatedRow.purchaseReqNo === state.inboundPurchaseReqFilter
-        : (state.inboundZoneFilter ? updatedRow.zone === state.inboundZoneFilter : true));
+        : (state.inboundZoneFilter ? (updatedRow.route || updatedRow.zone) === state.inboundZoneFilter : true));
     const stillVisible = matchesIdentityFilter && (!state.inboundFilter || updatedRow.category === state.inboundFilter);
     if (!stillVisible) {
       cardEl.remove();
@@ -4001,8 +4213,16 @@
   function populateDownloadZoneOptions() {
     const sel = $('#download-zone-select');
     if (!sel) return;
-    const zones = (ZONES[state.site] || []).concat([SAFETY_SUPPLY_ZONE]);
-    if (canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
+    const zones = (ZONES[state.site] || []).slice();
+    // 하이닉스: 라인이 없으면 라인 선택칸 자체를 숨긴다(전체만).
+    const hideSelect = !zones.length;
+    sel.classList.toggle('hidden', hideSelect);
+    const label = $('#download-zone-label');
+    if (label) label.classList.toggle('hidden', hideSelect);
+    if (!hideSelect) {
+      zones.push(SAFETY_SUPPLY_ZONE);
+      if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
+    }
     const current = sel.value;
     sel.innerHTML = `<option value="">전체 라인</option>` +
       zones.map((z) => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join('');
@@ -4087,7 +4307,8 @@
     summaryEl.innerHTML = `<div class="empty-state">검색 중...</div>`;
 
     // 라인 '전체'면 서버가 라인별로 따로 합산하고 행마다 fileZone을 붙여 준다(라인별 파일 만들기용).
-    const params = { site: state.site, startDate, endDate, zone, byZone: zone ? '' : '1' };
+    // 하이닉스는 라인 구분이 없어 라인별 파일로 나누지 않는다(byZone 끔, 파일 이름은 _전체).
+    const params = { site: state.site, startDate, endDate, zone, byZone: (zone || !(ZONES[state.site] || []).length) ? '' : '1' };
     try {
       // 거래명세서는 안전용품을 뺀 행 + 뺀 건수·사용설비 확인 필요 목록(withExcluded=1 → { rows, safetyExcluded, equipmentCheck }).
       const [purchase, outbound, txRes] = await Promise.all([
@@ -4136,7 +4357,7 @@
     },
     transaction: {
       label: '거래명세서',
-      columns: ['S/N 관리여부', 'BQMS', 'S/N', '수량', '라인', '층', '', '자재코드', '품명', '규격', '단위'],
+      columns: ['S/N 관리여부', 'F CODE', 'S/N', '수량', '라인', '층', '', '자재코드', '품명', '규격', '단위'],
       toRow: (r) => [r.snManaged ? 'Y' : 'N', r.bqms, r.sn, r.qty, r.zone, r.floor, '', r.itemId, r.itemName, r.spec, r.unit]
     }
   };
@@ -4805,7 +5026,8 @@
     const lines = [...new Set(rows.map((r) => String(r.zoneLabel || r.zone || '').trim()).filter(Boolean))].join(', ');
     const values = Object.assign({}, vars, {
       SITE: lines, '라인': lines, MM: String(date.getMonth() + 1), N: String(erpWeekOfMonth(date)),
-      NN: String(erpIsoWeek(date)).padStart(2, '0')
+      NN: String(erpIsoWeek(date)).padStart(2, '0'),
+      YYMMDD: String(date.getFullYear()).slice(-2) + String(date.getMonth() + 1).padStart(2, '0') + String(date.getDate()).padStart(2, '0')
     });
     // {PART} 비어 있으면: 서로 다른 자재코드 1개 → 그 자재명(“{PART} 등”의 “ 등” 제거) / 2개 이상 → 'PART'
     if (!String(values.PART == null ? '' : values.PART).trim() && rows.length) {

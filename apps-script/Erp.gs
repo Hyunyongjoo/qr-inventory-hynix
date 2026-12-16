@@ -40,6 +40,8 @@ const PURCHASE_TYPE_DEFAULT_EQUIPMENT = 'SCRUBBER';
 const ERP_REASON_SAME_AS_TITLE = '명칭과 동일';
 // 긴급 등록 배치는 기타요청사유 끝에 이 문구를 붙인다(명칭은 그대로).
 const ERP_URGENT_REASON_SUFFIX = ' 긴급요망';
+// TODO(인터뷰): 하이닉스 긴급 건 명칭 표기([긴급] 접두어를 명칭에 붙이는지) 확인 후 반영. 지금은 삼성과 같이 사유 끝에만 붙인다.
+// TODO(인터뷰): ERP 결재라인(하이닉스 사이트별) 확인 후 PC 프로그램 설정에 반영.
 
 // 구매유형 자동 제안 규칙 시트. 시트를 고치면 코드 수정 없이 반영된다(10분 캐시, 편집 시 onEdit가 캐시 삭제).
 const PROPOSAL_RULE_SHEET_NAME = '유형제안규칙';
@@ -60,13 +62,22 @@ const RULE_KIND = {
 // 행 형식: [우선순위, 사이트, '특이사항 단어', 단어, 유형코드, 'Y', 설명]
 // TODO(인터뷰): 하이닉스 구매유형이 정해지면 사이트별 특이사항 단어 규칙을 채운다(삼성 규칙은 뺐음).
 const NOTE_WORD_RULE_ROWS = [];
-// 초기 규칙(시트가 없거나 비어 있을 때만 채운다). 열 순서는 PROPOSAL_RULE_HEADERS와 같다.
-// TODO(인터뷰): 안전재고(구매경로) / 안전용품 사용설비 / 자재명 포함 규칙을 사이트별 유형코드로 추가한다.
-//   예: [10, '이천', '구매경로', '안전재고', '(안전재고 유형코드)', 'Y', '안전재고 메뉴로 들어온 요청']
+// 초기 규칙. 열 순서는 PROPOSAL_RULE_HEADERS와 같다. 시트가 비어 있으면 setupPurchaseTypeSheet가,
+// 이미 있으면 "구매유형 조건표 교체(백업 후)" 메뉴가 이 규칙으로 바꾼다.
+//  - 구매 메뉴 [세정]/[수리] 화면(구매경로 세정/수리) → 유상 세정 / 유상 수리
+//  - [안전용품구매](구매경로 안전용품) → 환경안전용품
+//  - 그 외(일반 구매·출고보충) → 같은 자재의 이전 확정 유형, 없으면 기본값(유상 일반)
+// TODO(인터뷰): KEY-FOUNDRY 건 유형(어떤 유형으로 등록할지) 확인 후 규칙/유형 추가.
 const PROPOSAL_RULE_SEED_ROWS = [
   ...NOTE_WORD_RULE_ROWS,
+  [10, '이천', '구매경로', '세정', 'I-02', 'Y', '[세정] 화면 요청 → 유상 세정'],
+  [10, '이천', '구매경로', '수리', 'I-03', 'Y', '[수리] 화면 요청 → 유상 수리'],
+  [10, '이천', '구매경로', '안전용품', 'I-05', 'Y', '[안전용품구매] 요청 → 환경안전용품'],
+  [10, '청주', '구매경로', '세정', 'C-03', 'Y', '[세정] 화면 요청 → 유상 세정'],
+  [10, '청주', '구매경로', '수리', 'C-02', 'Y', '[수리] 화면 요청 → 유상 수리'],
+  [10, '청주', '구매경로', '안전용품', 'C-04', 'Y', '[안전용품구매] 요청 → 환경안전용품'],
   [90, '전체', '이전 확정', '', '', 'Y', '같은 사이트·자재코드의 마지막 확정 유형'],
-  [99, '전체', '기본값', '', '', 'Y', '구매유형 시트의 기본값=Y 유형']
+  [99, '전체', '기본값', '', '', 'Y', '구매유형 시트의 기본값=Y 유형(유상 일반)']
 ];
 
 // 구매발주및입고 시트 맨 오른쪽에 추가하는 열(기존 열 위치 불변 — sheet_()의 ensureColumns_가 끝에 덧붙인다).
@@ -98,8 +109,8 @@ const ERP_LOCKED_STATUSES = [ERP_STATUS.WAITING, ERP_STATUS.RUNNING, ERP_STATUS.
 const TYPE_STATE = { PROPOSED: '제안', CONFIRMED: '확정', NEEDS_CHECK: '확인필요' };
 // 사용자가 행의 유형을 직접 바꿨을 때 남기는 제안근거.
 const TYPE_REASON_MANUAL = '직접 지정';
-// 명칭템플릿 변수 중 입력칸 없이 자동으로 채우는 것({라인} = {SITE}, {NN} = ISO 주차).
-const ERP_AUTO_VARS = ['SITE', '라인', 'MM', 'N', 'NN'];
+// 명칭템플릿 변수 중 입력칸 없이 자동으로 채우는 것({라인} = {SITE}, {NN} = ISO 주차, {YYMMDD} = 등록일 6자리).
+const ERP_AUTO_VARS = ['SITE', '라인', 'MM', 'N', 'NN', 'YYMMDD'];
 // 등록중인데 이 시간 동안 결과가 없으면 대기로 되돌린다(PC 중단 대비).
 const ERP_STALE_MS = 20 * 60 * 1000;
 // 구매 pending 한 번에 내려주는 최대 배치 수(PC v25는 빈 응답이 올 때까지 반복해서 받는다).
@@ -308,7 +319,7 @@ function isoWeek_(date) {
 // 명칭/기타요청사유 템플릿에 넣을 값.
 //  - {SITE}·{라인}: 묶음 행들의 라인 값을 구매라인 시트의 청구서표기로 바꿔 중복 제거 후 ', ' 연결
 //                  (site가 없거나 표에 없는 라인은 라인 값 그대로. 예: 이천 M10 → 구매라인 시트의 청구서표기)
-//  - {MM}: 등록일 월, {N}: 월 기준 주차, {NN}: ISO 주차 2자리
+//  - {MM}: 등록일 월, {N}: 월 기준 주차, {NN}: ISO 주차 2자리, {YYMMDD}: 등록일 YYMMDD 6자리(예: 261216)
 //  - {PART}: 명칭변수 PART를 입력했으면 그 값. 비어 있으면 배치의 품목 수(서로 다른 자재코드 수)로 정한다:
 //            1개 → 그 품목의 자재명 / 2개 이상 → 'PART'. 1개일 때는 템플릿의 "{PART} 등"에서 " 등"을 지운다.
 const ERP_PART_MULTI = 'PART';
@@ -322,6 +333,7 @@ function erpTemplateValues_(rows, vars, date, site) {
   values.MM = Utilities.formatDate(d, 'Asia/Seoul', 'M');
   values.N = String(weekOfMonth_(d));
   values.NN = ('0' + isoWeek_(d)).slice(-2);
+  values.YYMMDD = Utilities.formatDate(d, 'Asia/Seoul', 'yyMMdd');
   if (!String(values.PART == null ? '' : values.PART).trim() && list.length) {
     const codes = [];
     list.forEach(r => {
@@ -557,7 +569,16 @@ function routeFromValue_(v) {
   if (!z) return '';
   if (z === ruleNorm_(SAFETY_STOCK_ZONE)) return SAFETY_STOCK_ZONE;
   if (z === ruleNorm_(SAFETY_SUPPLY_ZONE)) return SAFETY_SUPPLY_ZONE;
+  // 하이닉스 추가 경로(Code.gs): 출고보충(출고 시 자동 등록) / 세정 / 수리(구매 메뉴 버튼)
+  if (z === ruleNorm_(ROUTE_REPLENISH)) return ROUTE_REPLENISH;
+  if (z === ruleNorm_(ROUTE_CLEANING)) return ROUTE_CLEANING;
+  if (z === ruleNorm_(ROUTE_REPAIR)) return ROUTE_REPAIR;
   return '';
+}
+
+// 출고 시 자동으로 만든 출고보충 구매 행인지(구매경로 = 출고보충).
+function isReplenishRow_(r) {
+  return purchaseRouteOf_(r) === ROUTE_REPLENISH;
 }
 
 // 특이사항 단어 일치. 영문/숫자만으로 된 값(WI, WO 등)은 단어 단위로만 본다(WIRE, TWO 제외).
