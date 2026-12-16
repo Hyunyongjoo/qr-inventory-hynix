@@ -46,9 +46,9 @@
   ],
   "popup_select_button": "선택",
   "popup_cancel_button": "취소",
-  "default_cause_dept": "TODO",
+  "default_cause_dept": "하이닉스팀",
   "popup_search_words": {
-    "원인부서": "TODO"
+    "원인부서": "하이닉스팀"
   },
   "popup_search_button": "조회",
   "default_request_reason": "고객사 AS간 필요한 파트 구매 요청 건 입니다.",

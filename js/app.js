@@ -21,11 +21,15 @@
   const ROUTE_REPLENISH = '출고보충';
   const ROUTE_CLEANING = '세정';
   const ROUTE_REPAIR = '수리';
+  // 구매 후 출고(출고 대기): 출고 화면 [구매요청]/[신규 자재 구매요청], 특이사항 키파운드리 구매. 서버 ROUTE_BUY_THEN_OUT.
+  const ROUTE_BUY_THEN_OUT = '구매후출고';
+  // 출고 대기 경과일이 이 값 이상이면 입고확인 카드에서 눈에 띄는 색으로 표시한다.
+  const WAITING_ALERT_DAYS = 7;
   // 안전재고구매는 하이닉스에서 쓰지 않는다. 코드는 남겨 두고 버튼·필터만 끈다(true로 바꾸면 다시 보인다).
   const SAFETY_STOCK_ENABLED = false;
   // "건별 출고" 모드(출고 방식 선택 화면)를 쓰는 사이트. 삼성용에서는 기흥 전용이었다.
   // 여기에 없는 사이트는 출고 시 라인 선택 후 바로 라인별 출고 스캔으로 간다.
-  // TODO(인터뷰): 하이닉스에서 건별 출고가 필요한 사이트가 있으면 추가. 지금은 적용 사이트 없음.
+  // 하이닉스: 건별 출고 사이트 없음(해당 없음).
   const PER_CASE_OUT_SITES = [];
   // 구매 라인 선택 화면의 "안전재고구매" 버튼 값. 서버(Code.gs SAFETY_STOCK_ZONE)와 일치해야 한다.
   const SAFETY_STOCK_ZONE = '안전재고';
@@ -50,6 +54,10 @@
     purchaseKind: 'general',
     quickItems: [],
     outSearchRows: [],
+    // 출고 화면: 현재 탭('search' | 'qr'), 검색 목록 체크 선택(index), 특이사항 빠른 버튼
+    outTab: 'search',
+    outSelectedIdx: new Set(),
+    outNoteButtons: [],
     purchaseCart: [],
     purchaseSearchRows: [],
     purchaseSelectedIdx: new Set(),
@@ -433,13 +441,20 @@
     label.textContent = state.scanType === 'OUT' ? `${state.site} · 출고` : `${state.site} · 입고`;
     // 출고 화면에만 자재 검색 목록(사용자재 기준, 세트 포함, 현재고 표시)을 보여 준다.
     const isOut = state.scanType === 'OUT';
-    $('#out-search-section').classList.toggle('hidden', !isOut);
+    $('#out-tab-bar').classList.toggle('hidden', !isOut);
+    $('#out-note-section').classList.toggle('hidden', !isOut);
     if (isOut) {
       $('#out-search-input').value = '';
       $('#out-spec-search-input').value = '';
       $('#out-search-results').innerHTML = '';
+      $('#out-note-input').value = '';
       state.outSearchRows = [];
+      state.outSelectedIdx = new Set();
+      renderOutBulkUI();
+      loadOutNoteButtons();
     }
+    // 하이닉스는 검색 출고가 주력이라 출고 화면은 [자재 검색] 탭으로 연다. 입고는 QR 화면 그대로.
+    setOutTab('search');
   }
 
   // ------------------------- 내비게이션 -------------------------
@@ -649,6 +664,9 @@
     $('#cart-submit-btn').addEventListener('click', submitCart);
     $('#out-search-input').addEventListener('input', debounce(searchOutMaterials, 300));
     $('#out-spec-search-input').addEventListener('input', debounce(searchOutMaterials, 300));
+    $('#out-select-all').addEventListener('change', (e) => toggleOutSelectAll(e.target.checked));
+    $('#out-bulk-add-btn').addEventListener('click', openOutBulkQuantityModal);
+    $$('.out-tab').forEach((b) => b.addEventListener('click', () => setOutTab(b.dataset.tab)));
     $('#scan-back-btn').addEventListener('click', () => {
       let target = 'actions';
       if (state.scanType === 'OUT' && PER_CASE_OUT_SITES.includes(state.site)) target = 'out-mode';
@@ -916,8 +934,12 @@
           $('#manual-code-input').value = '';
           return;
         }
-        state.currentScanItem = Object.assign({}, result.item, { _stock: availableQty, _stockExempt: !!result.stockExempt });
-        renderScanResultOut(result.item, availableQty);
+        state.currentScanItem = Object.assign({}, result.item, {
+          _stock: availableQty, _stockExempt: !!result.stockExempt,
+          _available: result.available == null ? availableQty : Number(result.available),
+          _waiting: Number(result.waitingQty) || 0, _waitingRows: result.waitingRows || []
+        });
+        renderScanResultOut(result.item, availableQty, Number(result.waitingQty) || 0);
         debugSetLookup(`조회 성공: ${result.item.ItemName} (${result.item.ItemID}), 현재고 ${availableQty}`);
         if (DEBUG_QR) toast(`조회 결과: ${result.item.ItemName} (${result.item.ItemID}) 발견`, 'success');
       }
@@ -959,7 +981,7 @@
     return String(code == null ? '' : code).normalize('NFC').replace(/\s+/g, '').toUpperCase() === '환경안전용품';
   }
 
-  function renderScanResultOut(item, quantity) {
+  function renderScanResultOut(item, quantity, waiting) {
     $('#scan-result-card').classList.remove('hidden');
     $('#scan-item-title').classList.add('hidden');
     $('#scan-item-info-in').classList.remove('hidden');
@@ -973,7 +995,7 @@
       ? (item.maxSets == null ? '재고 관리 제외' : `최대 ${Number(item.maxSets).toLocaleString()}세트 출고 가능`)
       : isEnvSafetyCode_(item.ItemID)
         ? '재고 관리 제외(환경안전용품)'
-        : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}`;
+        : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}${waiting ? ` (대기 ${waiting})` : ''}`;
 
     $('#scan-quantity').value = '';
     $('#scan-quantity').disabled = false;
@@ -1065,14 +1087,17 @@
       setName: item.isSet ? item.setName : '',
       components: item.components || [],
       stock: item._stock,
+      available: item._available,
+      waiting: item._waiting || 0,
+      waitingRows: item._waitingRows || [],
       stockExempt: !!item._stockExempt
     };
     // 출고: 담은 목록 전체(같은 자재 여러 줄, 세트 구성 자재 포함)의 합계가 현재고를 넘으면 담지 않는다
     // (서버 stockOut_도 다시 검증한다).
     if (state.scanType === 'OUT') {
-      const shortMsg = outCartShortage_(state.cart.concat([entry]));
-      if (shortMsg) {
-        toast(shortMsg, 'error');
+      const check = outCartCheck_(state.cart.concat([entry]));
+      if (check.messages.length) {
+        toast(check.messages.join(' / '), 'error');
         return;
       }
     }
@@ -1082,35 +1107,79 @@
     resetScanCard();
   }
 
-  // 출고 담은 목록의 자재별 필요 수량 합계가 현재고를 넘는 자재가 있으면 안내 문구, 없으면 ''.
-  // 세트는 구성 자재별(세트당 수량 × 세트 수)로 풀어 같은 자재의 낱개 출고와 합친다. 재고 관리 제외 품목은 검사하지 않는다.
-  function outCartShortage_(entries) {
+  // 출고 담은 목록 검사: 자재별(세트는 구성 자재로 풀어 같은 자재 낱개와 합침) 필요 수량 합계가 출고 한도를 넘는지.
+  // 한도 = 현재고(출고 대기 건이 있으면 그 요청자 출고분까지 포함한 전체). 출고 대기 수량을 일반 출고에 쓰는지는
+  // 출고 버튼을 누를 때 "구매 후 출고 건으로 출고할까요?"에서 정하고, 아니오면 가용 재고(현재고 - 대기)까지만 허용한다.
+  // 반환 { overKeys: Set(자재키), messages: [문구], byKey: Map }. 재고 관리 제외 품목은 검사하지 않는다.
+  function outItemKey_(code) {
+    return String(code == null ? '' : code).replace(/\s+/g, '').toUpperCase();
+  }
+
+  function outCartNeeds_(entries) {
     const need = new Map();
-    const add = (code, name, qty, stock, exempt) => {
+    const add = (code, name, qty, stock, waiting, exempt, uid) => {
       if (exempt || stock == null) return;
-      const key = String(code).replace(/\s+/g, '').toUpperCase();
-      const cur = need.get(key) || { code, name, qty: 0, stock };
+      const key = outItemKey_(code);
+      const cur = need.get(key) || { code, name, qty: 0, stock: Number(stock) || 0, waiting: Number(waiting) || 0, uids: new Set() };
       cur.qty += qty;
+      cur.uids.add(uid);
       need.set(key, cur);
     };
     entries.forEach((c) => {
       if (c.isSet) {
-        (c.components || []).forEach((comp) => add(comp.itemId, comp.itemName, comp.perSet * c.quantity, comp.stock, comp.stockExempt));
+        (c.components || []).forEach((comp) => add(comp.itemId, comp.itemName, comp.perSet * c.quantity, comp.stock, comp.waiting, comp.stockExempt, c.uid));
       } else {
-        add(c.itemId, c.itemName, c.quantity, c.stock, c.stockExempt || isEnvSafetyCode_(c.itemId));
+        add(c.itemId, c.itemName, c.quantity, c.stock, c.waiting, c.stockExempt || isEnvSafetyCode_(c.itemId), c.uid);
       }
     });
-    const short = [...need.values()].filter((n) => n.qty > n.stock);
-    if (!short.length) return '';
-    return '재고 부족: ' + short.map((n) => `${n.name || n.code} 현재고 ${n.stock}, 담은 합계 ${n.qty}`).join(' / ');
+    return need;
   }
 
-  // 출고 화면 자재 검색 목록(사용자재 기준, 세트 포함). 현재고 0(세트는 구성 자재 부족)이면 "재고 없음"으로 선택 불가.
+  function outCartCheck_(entries) {
+    const need = outCartNeeds_(entries);
+    const overKeys = new Set();
+    const messages = [];
+    need.forEach((n, key) => {
+      if (n.qty <= n.stock) return;
+      overKeys.add(key);
+      messages.push(`${n.name || n.code}: 현재고 ${n.stock}${n.waiting ? ` (대기 ${n.waiting})` : ''}, 담은 합계 ${n.qty} - 재고 초과`);
+    });
+    return { overKeys, messages, need };
+  }
+
+  // 현재고 표시: "현재고 5 (대기 2)"
+  function outStockText_(m) {
+    if (m.stockExempt) return '재고 관리 제외';
+    const st = Number(m.stock) || 0;
+    const w = Number(m.waiting) || 0;
+    const avail = m.available == null ? st : Number(m.available);
+    if (avail <= 0) return w ? `가용 0 · 현재고 ${st.toLocaleString()} (대기 ${w})` : '재고 없음';
+    return `현재고 ${st.toLocaleString()}${w ? ` (대기 ${w})` : ''}`;
+  }
+
+  // ---- 출고 화면 탭: [자재 검색](기본) / [QR 스캔] ----
+  function setOutTab(tab) {
+    state.outTab = tab === 'qr' ? 'qr' : 'search';
+    const isOut = state.scanType === 'OUT';
+    $$('.out-tab').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === state.outTab));
+    $('#out-search-section').classList.toggle('hidden', !isOut || state.outTab !== 'search');
+    $('#scan-qr-panel').classList.toggle('hidden', isOut && state.outTab !== 'qr');
+    if (isOut && state.outTab === 'search') {
+      stopScanning();
+      closeOcrCamera();
+      resetScanCard();
+      setTimeout(() => { const el = $('#out-search-input'); if (el) el.focus(); }, 0);
+    }
+  }
+
+  // 출고 화면 자재 검색 목록(사용자재 기준, 세트 포함). 체크해서 [선택 자재 담기]. 가용 재고 0이면 [구매요청].
   async function searchOutMaterials() {
     const q = $('#out-search-input').value.trim();
     const specQ = $('#out-spec-search-input').value.trim();
     const resultsEl = $('#out-search-results');
     state.outSearchRows = [];
+    state.outSelectedIdx = new Set();
+    renderOutBulkUI();
     if (!q && !specQ) {
       resultsEl.innerHTML = '';
       return;
@@ -1120,6 +1189,8 @@
       const site = state.site;
       const rows = await Api.get('searchOutMaterials', { site, query: q, specQuery: specQ });
       if (state.site !== site || state.currentView !== 'scan' || state.scanType !== 'OUT') return;
+      // 응답이 오기 전에 검색어가 바뀌었으면 그리지 않는다(다음 응답이 그린다).
+      if ($('#out-search-input').value.trim() !== q || $('#out-spec-search-input').value.trim() !== specQ) return;
       state.outSearchRows = rows;
       renderOutSearchList(rows);
     } catch (err) {
@@ -1129,13 +1200,18 @@
 
   function outRowAvailable_(m) {
     if (m.isSet) return !m.error && (m.maxSets == null || m.maxSets > 0);
-    return m.stockExempt || Number(m.stock) > 0;
+    return m.stockExempt || (m.available == null ? Number(m.stock) > 0 : Number(m.available) > 0);
   }
 
   function renderOutSearchList(rows) {
     const resultsEl = $('#out-search-results');
     if (!rows.length) {
-      resultsEl.innerHTML = `<div class="empty-state">검색 결과가 없습니다.</div>`;
+      resultsEl.innerHTML = `
+        <div class="empty-state">검색 결과가 없습니다.
+          <div><button type="button" class="btn btn-secondary btn-small" id="out-new-item-btn">신규 자재 구매요청</button></div>
+        </div>`;
+      $('#out-new-item-btn').addEventListener('click', openNewItemPurchaseModal);
+      renderOutBulkUI();
       return;
     }
     resultsEl.innerHTML = rows.map((m, i) => {
@@ -1145,44 +1221,276 @@
         stockText = m.error ? escapeHtml(m.error)
           : (m.maxSets == null ? '재고 관리 제외' : (m.maxSets > 0 ? `최대 ${m.maxSets}세트` : '재고 없음'));
       } else {
-        stockText = m.stockExempt ? '재고 관리 제외' : (Number(m.stock) > 0 ? `현재고 ${Number(m.stock).toLocaleString()}` : '재고 없음');
+        stockText = escapeHtml(outStockText_(m));
       }
       const shortage = m.isSet && !m.error && m.shortage && m.shortage.length
         ? `<span class="cart-error-msg">부족: ${escapeHtml(m.shortage.join(', '))}</span>` : '';
+      const canBuy = !ok && !m.error && !m.stockExempt;
       return `
-        <div class="item-row out-search-row${ok ? '' : ' is-disabled'}" data-idx="${i}" ${ok ? '' : 'aria-disabled="true"'}>
-          <div class="row-main">
+        <div class="item-row out-search-row${ok ? '' : ' is-unavailable'}" data-idx="${i}">
+          <label class="item-checkbox-wrap">
+            <input type="checkbox" class="out-item-checkbox" data-idx="${i}" ${ok ? '' : 'disabled'} ${state.outSelectedIdx.has(i) ? 'checked' : ''} />
+          </label>
+          <div class="row-main out-item-main" data-idx="${i}">
             <span class="primary">${escapeHtml(m.itemName)}</span>
             <span class="secondary">${m.isSet ? '세트' : escapeHtml(m.itemId)}${m.bqms ? ' · ' + escapeHtml(m.bqms) : ''}${m.spec ? ' · ' + escapeHtml(m.spec) : ''}</span>
             ${shortage}
           </div>
-          <span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>
+          ${canBuy
+            ? `<div class="out-row-side"><span class="po-status-tag po-status-none">${stockText}</span>
+                 <button type="button" class="btn btn-small btn-secondary out-buy-btn" data-idx="${i}">구매요청</button></div>`
+            : `<span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>`}
         </div>
       `;
     }).join('');
-    $$('.out-search-row', resultsEl).forEach((row) => {
-      row.addEventListener('click', () => {
-        const m = rows[Number(row.dataset.idx)];
+    $$('.out-item-checkbox', resultsEl).forEach((cb) => {
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', (e) => {
+        const i = Number(cb.dataset.idx);
+        if (e.target.checked) state.outSelectedIdx.add(i);
+        else state.outSelectedIdx.delete(i);
+        renderOutBulkUI();
+      });
+    });
+    $$('.out-item-main', resultsEl).forEach((el) => {
+      el.addEventListener('click', () => {
+        const i = Number(el.dataset.idx);
+        const m = rows[i];
         if (!outRowAvailable_(m)) {
           toast(m.isSet && m.shortage && m.shortage.length
             ? `재고 부족으로 세트를 출고할 수 없습니다: ${m.shortage.join(', ')}`
-            : `${m.itemName}: 재고가 없습니다.`, 'error');
+            : `${m.itemName}: 출고할 수 있는 재고가 없습니다. [구매요청]을 누르세요.`, 'error');
           return;
         }
-        selectOutMaterial(m);
+        const cb = resultsEl.querySelector(`.out-item-checkbox[data-idx="${i}"]`);
+        if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); }
       });
+    });
+    $$('.out-buy-btn', resultsEl).forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openBuyThenOutModal(rows[Number(btn.dataset.idx)]);
+      });
+    });
+    renderOutBulkUI();
+  }
+
+  function renderOutBulkUI() {
+    const total = state.outSearchRows.filter(outRowAvailable_).length;
+    const selected = state.outSelectedIdx.size;
+    $('#out-select-all-row').classList.toggle('hidden', total === 0);
+    const btn = $('#out-bulk-add-btn');
+    btn.disabled = selected === 0;
+    btn.textContent = selected > 0 ? `선택 자재 담기 (${selected})` : '선택 자재 담기';
+    const all = $('#out-select-all');
+    all.checked = total > 0 && selected === total;
+    all.indeterminate = selected > 0 && selected < total;
+  }
+
+  function toggleOutSelectAll(checked) {
+    state.outSelectedIdx = new Set();
+    if (checked) state.outSearchRows.forEach((m, i) => { if (outRowAvailable_(m)) state.outSelectedIdx.add(i); });
+    $$('.out-item-checkbox', $('#out-search-results')).forEach((cb) => {
+      cb.checked = state.outSelectedIdx.has(Number(cb.dataset.idx));
+    });
+    renderOutBulkUI();
+  }
+
+  // 검색 행 → 담은 목록 항목
+  function outCartEntryFrom_(m, quantity) {
+    if (m.isSet) {
+      return {
+        uid: 'c' + Date.now() + Math.floor(Math.random() * 100000),
+        itemId: '', itemName: m.itemName, spec: '', unit: '세트', quantity, zone: '',
+        isSet: true, setName: m.setName, components: m.components || [], stockExempt: false
+      };
+    }
+    return {
+      uid: 'c' + Date.now() + Math.floor(Math.random() * 100000),
+      itemId: m.itemId, itemName: m.itemName, spec: m.spec, unit: m.unit || '', quantity, zone: '',
+      isSet: false, setName: '', components: [],
+      stock: m.stockExempt ? null : Number(m.stock) || 0,
+      available: m.stockExempt ? null : (m.available == null ? Number(m.stock) || 0 : Number(m.available)),
+      waiting: Number(m.waiting) || 0,
+      waitingRows: m.waitingRows || [],
+      stockExempt: !!m.stockExempt
+    };
+  }
+
+  // [선택 자재 담기]: 선택한 자재마다 수량을 입력받아 담는다(기본 1). 이미 담긴 자재는 같은 줄 수량에 더한다.
+  // 담은 뒤에도 검색 목록은 그대로 둔다(선택만 해제).
+  function openOutBulkQuantityModal() {
+    const items = [...state.outSelectedIdx].sort((a, b) => a - b).map((i) => ({ m: state.outSearchRows[i], idx: i }));
+    if (!items.length) return;
+    const html = `
+      <div class="modal-sheet">
+        <h3>출고 수량 입력 (${items.length}개)</h3>
+        <div class="list">
+          ${items.map(({ m, idx }) => `
+            <div class="bulk-qty-row" data-idx="${idx}">
+              <div class="row-main">
+                <span class="primary">${escapeHtml(m.itemName)}</span>
+                <span class="secondary">${m.isSet ? (m.maxSets == null ? '세트' : `세트 · 최대 ${m.maxSets}세트`) : escapeHtml(m.itemId) + ' · ' + escapeHtml(outStockText_(m))}</span>
+              </div>
+              <input type="number" class="input bulk-qty-input" data-idx="${idx}" min="1" step="1" inputmode="numeric" value="1" />
+            </div>
+          `).join('')}
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="out-bulk-cancel">취소</button>
+          <button class="btn btn-primary" id="out-bulk-confirm">담기</button>
+        </div>
+      </div>
+    `;
+    openModal(html);
+    $('#out-bulk-cancel').addEventListener('click', closeModal);
+    $('#out-bulk-confirm').addEventListener('click', () => {
+      const adds = [];
+      for (const el of $$('.bulk-qty-input')) {
+        const m = state.outSearchRows[Number(el.dataset.idx)];
+        const qty = Number(el.value);
+        if (!qty || qty <= 0 || !Number.isInteger(qty)) {
+          toast(`${m.itemName}의 수량을 입력하세요.`, 'error');
+          return;
+        }
+        adds.push({ m, qty });
+      }
+      adds.forEach(({ m, qty }) => {
+        const same = state.cart.find((c) => (m.isSet ? c.isSet && c.setName === m.setName : !c.isSet && outItemKey_(c.itemId) === outItemKey_(m.itemId)));
+        if (same) {
+          same.quantity = Number(same.quantity) + qty;
+          delete same.error;
+        } else {
+          state.cart.push(outCartEntryFrom_(m, qty));
+        }
+      });
+      closeModal();
+      state.outSelectedIdx = new Set();
+      $$('.out-item-checkbox', $('#out-search-results')).forEach((cb) => { cb.checked = false; });
+      renderOutBulkUI();
+      renderCart();
+      const check = outCartCheck_(state.cart);
+      toast(check.messages.length ? `담았습니다. 재고 초과 확인: ${check.messages.join(' / ')}` : `${adds.length}개 자재를 담았습니다.`,
+        check.messages.length ? 'error' : 'success');
     });
   }
 
-  function selectOutMaterial(m) {
-    const item = m.isSet
-      ? { isSet: true, setName: m.setName, ItemID: '', ItemName: m.itemName, Spec: '', Unit: '세트',
-          components: m.components || [], maxSets: m.maxSets }
-      : { ItemID: m.itemId, ItemName: m.itemName, Spec: m.spec, Unit: m.unit || '',
-          _stock: m.stockExempt ? null : Number(m.stock) || 0, _stockExempt: !!m.stockExempt };
-    state.currentScanItem = item;
-    renderScanResultOut(item, m.stock);
-    $('#out-search-results').innerHTML = '';
+  // 특이사항 빠른 버튼(출고특이사항버튼 시트): 누르면 특이사항에 값이 들어간다(이미 값이 있으면 뒤에 덧붙임).
+  async function loadOutNoteButtons() {
+    const el = $('#out-note-buttons');
+    state.outNoteButtons = [];
+    el.innerHTML = '';
+    try {
+      const site = state.site;
+      const names = await Api.get('outNoteButtons', { site });
+      if (state.site !== site) return;
+      state.outNoteButtons = names || [];
+      el.innerHTML = state.outNoteButtons.map((n, i) =>
+        `<button type="button" class="btn btn-small btn-secondary out-note-btn" data-idx="${i}">${escapeHtml(n)}</button>`).join('');
+      $$('.out-note-btn', el).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const v = state.outNoteButtons[Number(btn.dataset.idx)];
+          const input = $('#out-note-input');
+          const cur = input.value.trim();
+          input.value = cur ? `${cur} ${v}` : v;
+        });
+      });
+    } catch (err) {
+      el.innerHTML = '';
+    }
+  }
+
+  // ---- 구매 후 출고 요청(재고 없음) ----
+  // 단품: 입력 수량 그대로 구매후출고 행. 세트: 지금 출고하려는 세트 수 기준으로 가용 재고가 모자란 구성 자재만(서버 계산).
+  function openBuyThenOutModal(m) {
+    const html = `
+      <div class="modal-sheet">
+        <h3>구매요청 (구매 후 출고)</h3>
+        <p class="muted">${escapeHtml(m.itemName)}${m.isSet ? '' : ' (' + escapeHtml(m.itemId) + ')'}${m.isSet ? '' : ' · ' + escapeHtml(outStockText_(m))}</p>
+        <p class="muted">${m.isSet
+          ? '출고하려는 세트 수를 입력하세요. 가용 재고가 모자란 구성 자재만 구매요청됩니다.'
+          : '재고가 없어 구매요청합니다. 입고되면 일반 재고로 쓰지 않고 요청자에게 곧바로 출고됩니다.'}</p>
+        <label class="field-label">${m.isSet ? '출고할 세트 수' : '수량'}</label>
+        <input type="number" id="bto-qty" class="input" min="1" step="1" inputmode="numeric" placeholder="수량" />
+        <label class="field-label">필요일자 (선택)</label>
+        <input type="date" id="bto-date" class="input" />
+        <label class="field-label">특이사항 (선택)</label>
+        <input type="text" id="bto-note" class="input" placeholder="예: 키파운드리, M14" />
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="bto-cancel">취소</button>
+          <button class="btn btn-primary" id="bto-confirm">구매요청</button>
+        </div>
+      </div>
+    `;
+    openModal(html);
+    $('#bto-cancel').addEventListener('click', closeModal);
+    $('#bto-confirm').addEventListener('click', () => {
+      const qty = Number($('#bto-qty').value);
+      if (!qty || qty <= 0 || !Number.isInteger(qty)) { toast('수량을 입력하세요.', 'error'); return; }
+      const item = m.isSet
+        ? { itemName: m.setName || m.itemName, quantity: qty }
+        : { itemId: m.itemId, bqms: m.bqms, itemName: m.itemName, spec: m.spec, quantity: qty };
+      submitBuyThenOut_([item], $('#bto-date').value, $('#bto-note').value.trim(), $('#bto-confirm'));
+    });
+  }
+
+  // 검색 결과가 없을 때 [신규 자재 구매요청]: 품명·규격·수량(필수), 메모(선택). 서버가 임시 자재코드(NEW-…)로 Items에 ★신규 등록.
+  function openNewItemPurchaseModal() {
+    const html = `
+      <div class="modal-sheet">
+        <h3>신규 자재 구매요청 (구매 후 출고)</h3>
+        <p class="muted">자재코드를 모르는 자재입니다. 임시 자재코드로 등록되고, 자재담당자가 실제 자재코드로 바꾼 뒤 청구서를 등록합니다.</p>
+        <label class="field-label">품명 *</label>
+        <input type="text" id="new-item-name" class="input" value="${escapeHtml($('#out-search-input').value.trim())}" />
+        <label class="field-label">규격 *</label>
+        <input type="text" id="new-item-spec" class="input" value="${escapeHtml($('#out-spec-search-input').value.trim())}" />
+        <label class="field-label">수량 *</label>
+        <input type="number" id="new-item-qty" class="input" min="1" step="1" inputmode="numeric" />
+        <label class="field-label">메모 (선택)</label>
+        <input type="text" id="new-item-memo" class="input" placeholder="제조사, 사진 위치 등" />
+        <label class="field-label">필요일자 (선택)</label>
+        <input type="date" id="new-item-date" class="input" />
+        <label class="field-label">특이사항 (선택)</label>
+        <input type="text" id="new-item-note" class="input" />
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="new-item-cancel">취소</button>
+          <button class="btn btn-primary" id="new-item-confirm">구매요청</button>
+        </div>
+      </div>
+    `;
+    openModal(html);
+    $('#new-item-cancel').addEventListener('click', closeModal);
+    $('#new-item-confirm').addEventListener('click', () => {
+      const itemName = $('#new-item-name').value.trim();
+      const spec = $('#new-item-spec').value.trim();
+      const qty = Number($('#new-item-qty').value);
+      if (!itemName || !spec) { toast('품명과 규격을 입력하세요.', 'error'); return; }
+      if (!qty || qty <= 0 || !Number.isInteger(qty)) { toast('수량을 입력하세요.', 'error'); return; }
+      submitBuyThenOut_([{ newItem: true, itemName, spec, quantity: qty, memo: $('#new-item-memo').value.trim() }],
+        $('#new-item-date').value, $('#new-item-note').value.trim(), $('#new-item-confirm'));
+    });
+  }
+
+  async function submitBuyThenOut_(items, requiredDate, note1, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const result = await Api.postWithQueue('submitPurchase', {
+        site: state.site, zone: '', purchaseKind: ROUTE_BUY_THEN_OUT, pin: state.user.pin,
+        requiredDate, note1, note2: '', items
+      });
+      closeModal();
+      if (result.queued) {
+        toast('오프라인 상태입니다. 온라인 복귀 시 자동으로 구매요청됩니다.', '');
+      } else {
+        const d = result.data || {};
+        const list = (d.items || []).map((x) => `${x.itemName || x.itemId} ${x.qty}개`).join(', ');
+        toast(`구매요청(구매 후 출고) 등록: ${list || (d.count || 0) + '건'}. 입고되면 입고확인 화면에 '출고 대기'로 표시됩니다.`, 'success');
+      }
+      updateOfflineBadge();
+    } catch (err) {
+      toast(err.message || '구매요청 처리 중 오류가 발생했습니다.', 'error');
+      if (btn) btn.disabled = false;
+    }
   }
 
   // 자재 정보 화면만 초기화하고 다음 스캔 대기 상태로 복귀 (담은 목록에는 추가하지 않음)
@@ -1209,6 +1517,11 @@
     $('#view-container').classList.toggle('has-cart-footer', cart.length > 0 || state.purchaseCart.length > 0 || state.returnCart.length > 0 || state.transferCart.length > 0);
 
     const listEl = $('#cart-list');
+    if (state.scanType === 'OUT') {
+      renderOutCart_(listEl);
+      return;
+    }
+    $('#cart-submit-btn').disabled = false;
     listEl.innerHTML = cart.map((c) => `
       <div class="cart-row${c.error ? ' cart-row-error' : ''}" data-uid="${c.uid}">
         <div class="row-main">
@@ -1223,6 +1536,58 @@
     $$('.cart-delete-btn', listEl).forEach((btn) => {
       btn.addEventListener('click', () => removeFromCart(btn.dataset.uid));
     });
+  }
+
+  // 출고 담은 목록: 수량 수정·삭제. 수량을 바꾸면 바로 현재고와 비교해 초과 줄은 빨간색 + 안내,
+  // 초과가 하나라도 있으면 출고 버튼을 비활성화한다(서버 검증은 그대로).
+  function renderOutCart_(listEl) {
+    const check = outCartCheck_(state.cart);
+    const overUids = new Set();
+    check.need.forEach((n, key) => { if (check.overKeys.has(key)) n.uids.forEach((u) => overUids.add(u)); });
+    listEl.innerHTML = state.cart.map((c) => {
+      const over = overUids.has(c.uid);
+      let overMsg = '';
+      if (over) {
+        overMsg = c.isSet
+          ? '구성 자재 재고 초과: ' + (c.components || []).filter((comp) => check.overKeys.has(outItemKey_(comp.itemId)))
+            .map((comp) => `${comp.itemName || comp.itemId} 현재고 ${comp.stock}`).join(', ')
+          : `재고 초과: 현재고 ${c.stock}${c.waiting ? ` (대기 ${c.waiting})` : ''}`;
+      }
+      const sub = c.isSet ? '세트' : `${escapeHtml(c.itemId)}${c.stockExempt ? ' · 재고 관리 제외' : ` · ${escapeHtml(outStockText_(c))}`}`;
+      return `
+        <div class="cart-row purchase-cart-row${c.error || over ? ' cart-row-error' : ''}" data-uid="${c.uid}">
+          <div class="row-main">
+            <span class="primary">${escapeHtml(c.itemName)}${c.spec ? ' / ' + escapeHtml(c.spec) : ''}</span>
+            <span class="secondary">${sub}</span>
+            ${over ? `<span class="cart-error-msg">${escapeHtml(overMsg)}</span>` : ''}
+            ${c.error ? `<span class="cart-error-msg">${escapeHtml(c.error)}</span>` : ''}
+          </div>
+          <input type="number" class="input cart-qty-input out-cart-qty" data-uid="${c.uid}" min="1" step="1" inputmode="numeric" value="${c.quantity}" aria-label="수량" />
+          <button class="cart-delete-btn" data-uid="${c.uid}" aria-label="삭제">🗑️</button>
+        </div>
+      `;
+    }).join('');
+    $$('.cart-delete-btn', listEl).forEach((btn) => {
+      btn.addEventListener('click', () => removeFromCart(btn.dataset.uid));
+    });
+    $$('.out-cart-qty', listEl).forEach((input) => {
+      input.addEventListener('change', () => {
+        const item = state.cart.find((c) => c.uid === input.dataset.uid);
+        if (!item) return;
+        const qty = Number(input.value);
+        if (!qty || qty <= 0 || !Number.isInteger(qty)) {
+          toast('올바른 수량을 입력하세요.', 'error');
+        } else {
+          item.quantity = qty;
+          delete item.error;
+        }
+        renderCart();
+      });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+    });
+    const btn = $('#cart-submit-btn');
+    btn.disabled = check.overKeys.size > 0;
+    $('#cart-submit-label').textContent = check.overKeys.size > 0 ? '재고 초과 - 수량 확인' : '출고 완료';
   }
 
   function removeFromCart(uid) {
@@ -1262,7 +1627,38 @@
     closeOcrCamera();
 
     const btn = $('#cart-submit-btn');
+    const isOut = state.scanType === 'OUT';
+    if (isOut) {
+      // 이전 시도의 오류 표시는 지우고 다시 검사한다(실패 건 재시도).
+      state.cart.forEach((c) => { delete c.error; });
+      const check = outCartCheck_(state.cart);
+      if (check.messages.length) {
+        toast(check.messages.join(' / '), 'error');
+        renderCart();
+        return;
+      }
+      // 출고 대기(구매후출고) 건이 있는 자재: 그 건으로 출고할지 묻는다. 아니오면 가용 재고까지만 일반 출고.
+      for (const c of state.cart) {
+        c.useWaiting = false;
+        const waits = c.isSet
+          ? (c.components || []).flatMap((comp) => (comp.waitingRows || []).map((w) => Object.assign({ name: comp.itemName }, w)))
+          : (c.waitingRows || []).map((w) => Object.assign({ name: c.itemName }, w));
+        if (!waits.length) continue;
+        const desc = waits.map((w) => `${c.isSet ? w.name + ' ' : ''}요청자 ${w.requester || '-'}, ${w.qty}개${w.keyFoundry ? ' (KEY-FOUNDRY)' : ''}`).join(' / ');
+        c.useWaiting = confirm(`${c.itemName}\n구매 후 출고 건(${desc})으로 출고할까요?\n\n확인 = 구매 후 출고 건으로 출고\n취소 = 일반 재고에서 출고`);
+        if (!c.useWaiting) {
+          const shortComp = c.isSet
+            ? (c.components || []).filter((comp) => !comp.stockExempt && comp.available != null && comp.perSet * c.quantity > comp.available)
+            : (!c.stockExempt && c.available != null && c.quantity > c.available ? [c] : []);
+          if (shortComp.length) {
+            c.error = '일반 재고 출고는 가용 재고까지만 가능합니다: ' +
+              shortComp.map((x) => `${x.itemName || x.itemId} 가용 ${x.available}`).join(', ');
+          }
+        }
+      }
+    }
     btn.disabled = true;
+    const outNote = isOut ? $('#out-note-input').value.trim() : '';
     showBatchLoading(0, state.cart.length);
 
     const finishedUids = [];
@@ -1273,6 +1669,7 @@
     for (let i = 0; i < state.cart.length; i++) {
       const c = state.cart[i];
       showBatchLoading(i + 1, state.cart.length);
+      if (isOut && c.error) { failCount++; continue; }
       try {
         const action = state.scanType === 'IN' ? 'stockIn' : 'stockOut';
         // 장바구니 항목마다 requestId를 한 번만 만들어 두고, 실패 후 재시도할 때도 같은 값을 보낸다
@@ -1282,6 +1679,10 @@
         if (state.scanType === 'OUT' && c.isSet) {
           payload.setName = c.setName;
           payload.itemName = c.itemName;
+        }
+        if (isOut) {
+          payload.note = outNote;
+          payload.useWaiting = !!c.useWaiting;
         }
 
         const result = await Api.postWithQueue(action, payload);
@@ -1295,6 +1696,9 @@
           }
           if (state.scanType === 'OUT' && result.data && result.data.replenishError) {
             toast(`${c.itemName}: 출고는 완료됐지만 출고보충 구매 등록 실패 - 관리자에게 알려주세요`, 'error');
+          }
+          if (isOut && result.data && result.data.linkedQty) {
+            toast(`${c.itemName}: 구매 후 출고 건으로 ${result.data.linkedQty}개 출고(보충 구매 없음)`, 'success');
           }
         }
         finishedUids.push(c.uid);
@@ -1310,7 +1714,10 @@
 
     // 성공/오프라인 대기 처리된 항목은 목록에서 제거하고, 실패한 항목만 남겨 재시도할 수 있게 함
     state.cart = state.cart.filter((c) => !finishedUids.includes(c.uid));
+    if (isOut && !state.cart.length) $('#out-note-input').value = '';
     renderCart();
+    // 재고가 바뀌었으므로 검색 목록(현재고·대기 표시)을 새로 읽는다.
+    if (isOut && successCount && ($('#out-search-input').value.trim() || $('#out-spec-search-input').value.trim())) searchOutMaterials();
 
     const typeLabel = state.scanType === 'IN' ? '입고' : '출고';
     const parts = [];
@@ -1763,6 +2170,9 @@
         toast('오프라인 상태입니다. 온라인 복귀 시 자동으로 등록됩니다.', '');
       } else {
         toast(`구매요청 ${state.purchaseCart.length}건이 등록되었습니다.`, 'success');
+        if (result.data && result.data.keyFoundry) {
+          toast('키파운드리 건이라 구매 후 출고로 등록했습니다. 입고되면 입고확인 화면에 출고 대기로 표시됩니다.', '');
+        }
       }
       state.purchaseCart = [];
       $('#purchase-required-date').value = '';
@@ -3257,7 +3667,7 @@
     const sel = $('#inbound-zone-select');
     if (!sel) return;
     const zones = (ZONES[state.site] || []).slice();
-    zones.push(ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
+    zones.push(ROUTE_BUY_THEN_OUT, ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
     if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
     const current = sel.value;
     sel.innerHTML = `<option value="">전체</option>` +
@@ -3555,6 +3965,62 @@
     $$('.inbound-cancel-btn', container).forEach((btn) => btn.addEventListener('click', onInboundCancelClick));
     $$('.inbound-edit-btn', container).forEach((btn) => btn.addEventListener('click', onInboundEditClick));
     $$('.inbound-qty-edit-btn', container).forEach((btn) => btn.addEventListener('click', onInboundQtyEditClick));
+    $$('.inbound-convert-btn', container).forEach((btn) => btn.addEventListener('click', onInboundConvertClick));
+  }
+
+  // [재고 전환](자재담당자·관리자): 구매후출고 건의 남은 대기 수량을 일반 재고로 돌린다(확인 창 + 사유 입력).
+  function onInboundConvertClick(e) {
+    const rowIndex = Number(e.currentTarget.dataset.rowIndex);
+    const row = state.inboundRows.find((r) => r.rowIndex === rowIndex);
+    if (!row) return;
+    const html = `
+      <div class="modal-sheet">
+        <h3>재고 전환</h3>
+        <p class="muted">${escapeHtml(row.itemName)} (${escapeHtml(row.itemId)}) · 요청 ${escapeHtml(row.requester || '-')}</p>
+        <p>이 구매후출고 건을 더 이상 그 요청자에게 출고하지 않고, ${row.waitingQty > 0 ? `출고 대기 ${Number(row.waitingQty).toLocaleString()}개를` : '앞으로 입고되는 수량을'} 일반 재고로 돌립니다.
+          전환 뒤에는 일반 재고처럼 출고되고 출고보충도 정상 생성됩니다.</p>
+        <label class="field-label">사유 (선택)</label>
+        <input type="text" id="convert-reason" class="input" placeholder="예: 고객사 취소" />
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="convert-cancel">취소</button>
+          <button class="btn btn-primary" id="convert-confirm">재고 전환</button>
+        </div>
+      </div>
+    `;
+    openModal(html);
+    $('#convert-cancel').addEventListener('click', closeModal);
+    const confirmBtn = $('#convert-confirm');
+    confirmBtn.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      try {
+        const updated = await Api.post('convertToStock', {
+          site: state.site, rowIndex, reason: $('#convert-reason').value.trim(), pin: state.user.pin, requestId: Api.newRequestId()
+        });
+        closeModal();
+        updateInboundRowInPlace(updated);
+        toast('재고 전환되었습니다.' + (updated.releasedQty ? ` (${updated.releasedQty}개 일반 재고로)` : ''), 'success');
+      } catch (err) {
+        toast(err.message || '재고 전환 중 오류가 발생했습니다.', 'error');
+        confirmBtn.disabled = false;
+      }
+    });
+  }
+
+  // 구매후출고 카드 상단 표시: 출고 대기 N개 · 요청자 · N일째(7일 이상 강조) / KEY-FOUNDRY / 재고 전환됨.
+  function buyThenOutBadgesHtml_(r) {
+    if (!r.buyThenOut && !r.keyFoundry) return '';
+    const parts = [];
+    if (r.converted) {
+      parts.push(`<span class="bto-tag bto-converted">재고 전환됨${r.convertInfo ? ' · ' + escapeHtml(r.convertInfo) : ''}</span>`);
+    } else if (r.waitingQty > 0) {
+      const days = r.waitingDays == null ? null : Number(r.waitingDays);
+      const alert = days != null && days >= WAITING_ALERT_DAYS;
+      parts.push(`<span class="bto-tag bto-waiting${alert ? ' bto-alert' : ''}">출고 대기 ${Number(r.waitingQty).toLocaleString()}개 · 요청 ${escapeHtml(r.requester || '-')}${days != null ? ` · 출고 대기 ${days}일째` : ''}</span>`);
+    } else if (r.buyThenOut && !r.outboundDone) {
+      parts.push(`<span class="bto-tag">구매 후 출고 · 요청 ${escapeHtml(r.requester || '-')}</span>`);
+    }
+    if (r.keyFoundry) parts.push('<span class="bto-tag bto-kf">KEY-FOUNDRY</span>');
+    return parts.length ? `<div class="bto-tags">${parts.join('')}</div>` : '';
   }
 
   function statusBadgeClass(status) {
@@ -3607,7 +4073,7 @@
     // 재고사용(O)/부분입고/입고완료/부분출고는 활성화하고, 출고완료(전량 출고됨)와 안전재고 건은 비활성화한다.
     // 입고된 수량을 이미 다 출고한 건(출고 가능 수량 0)도 비활성화한다.
     const hasInboundQty = r.cumulativeQty > 0;
-    const canShipOut = !isSaving && !isSafetyStock && !isReplenish && !r.outboundDone &&
+    const canShipOut = !isSaving && !isSafetyStock && !isReplenish && !r.converted && !r.outboundDone &&
       (stockUseUpper === 'O' || hasInboundQty) && shippableOf_(r) > 0;
 
     // "수정" 버튼: 입고완료/부분출고/출고완료 건에만 표시하고, 그 건이 확정된 당일(최종입고일/최종출고일)에만
@@ -3652,6 +4118,11 @@
     const cancelHtml = canCancelInbound(r)
       ? `<button type="button" class="btn btn-small inbound-cancel-btn btn-danger" data-row-index="${r.rowIndex}">취소</button>`
       : '';
+    // [재고 전환]: 구매후출고 건(전환 전·취소 아님·출고완료 아님), 자재담당자·관리자만.
+    const canConvert = canManageInbound() && r.buyThenOut && !r.converted && !r.outboundDone && r.status !== '취소' && !isSaving;
+    const convertHtml = canConvert
+      ? `<button type="button" class="btn btn-small btn-secondary inbound-convert-btn" data-row-index="${r.rowIndex}">재고 전환</button>`
+      : '';
 
     const editHintHtml = isSaving
       ? `<div class="inbound-edit-hint muted">저장 중입니다. 잠시 후 다시 시도하세요</div>`
@@ -3665,11 +4136,13 @@
     const row2Html = (receiveShipEditHtml || cancelHtml)
       ? `<div class="inbound-card-actions inbound-card-actions-row2">${receiveShipEditHtml}${cancelHtml}</div>`
       : '';
+    const row3Html = convertHtml ? `<div class="inbound-card-actions inbound-card-actions-row2">${convertHtml}</div>` : '';
 
-    const actionsHtml = (row1Html || row2Html) ? `${row1Html}${row2Html}${editHintHtml}` : '';
+    const actionsHtml = (row1Html || row2Html || row3Html) ? `${row1Html}${row2Html}${row3Html}${editHintHtml}` : '';
 
     return `
-      <div class="card inbound-card" data-row-index="${r.rowIndex}">
+      <div class="card inbound-card${r.waitingQty > 0 && !r.converted ? ' inbound-card-waiting' : ''}" data-row-index="${r.rowIndex}">
+        ${buyThenOutBadgesHtml_(r)}
         <div class="inbound-card-meta">
           ${r.requestDate ? `<span>요청일자 ${formatPoDate(r.requestDate)}</span>` : ''}
           ${(r.route || r.zone) ? `<span>· ${escapeHtml(r.route || r.zone)}</span>` : ''}
@@ -3867,17 +4340,25 @@
         // 여기서 통과하면 실제 반영을 기다리지 않고 화면을 먼저 입고완료/부분입고로 갱신한다.
         const check = await Api.post('checkInboundQty', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin });
         closeModal();
+        // 구매후출고 건: "바로 출고할까요?" 예 → 입고와 같은 수량을 이 구매 행에 연결된 출고로 처리(출고보충 없음).
+        // 아니오 → 입고만 하고 출고 대기로 남는다(나중에 [출고] 버튼).
+        const thenOutbound = !!(row.buyThenOut && !row.converted) &&
+          confirm(`${row.itemName} ${qty}개 입고합니다.\n요청자 ${row.requester || '-'}에게 바로 출고할까요?\n(취소 = 입고만 하고 출고 대기로 남김)`);
         const original = state.inboundRows.find((r) => r.rowIndex === row.rowIndex);
         inboundSavingRows.add(row.rowIndex);
         if (original) updateInboundRowInPlace(buildOptimisticInboundRow_(original, check));
-        toast('입고 처리되었습니다.', 'success');
+        toast(thenOutbound ? '입고 후 바로 출고 처리 중입니다.' : '입고 처리되었습니다.', 'success');
 
         // 2단계(백그라운드): 실제 반영(입고수량 갱신 + 재고 증가)은 화면 갱신 뒤에 진행하고,
         // 실패하면 방금 바꾼 카드를 원래 상태로 되돌린다. 끝날 때까지 카드 버튼은 잠겨 있다.
-        Api.post('inboundByManager', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin })
+        Api.post('inboundByManager', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin, thenOutbound })
           .then((updatedRow) => {
             inboundSavingRows.delete(row.rowIndex);
             updateInboundRowInPlace(updatedRow);
+            if (thenOutbound) {
+              if (updatedRow.shipError) toast(`입고는 됐지만 출고 실패: ${updatedRow.shipError} (출고 대기로 남음)`, 'error');
+              else if (updatedRow.shippedNow) toast(`${row.itemName} ${updatedRow.shippedNow}개 출고까지 완료했습니다.`, 'success');
+            }
           })
           .catch((err) => {
             inboundSavingRows.delete(row.rowIndex);

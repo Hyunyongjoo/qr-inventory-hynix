@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no, minimal-ui" />
-<!-- TODO(인터뷰): 앱 이름은 인터뷰 후 확정 (manifest.json name과 같이) -->
+<!-- 앱 이름 확정: UNISEM CS 자재관리 (Hynix) (manifest.json name과 같이) -->
 <title>UNISEM CS 자재관리 (Hynix)</title>
 <meta name="theme-color" content="#0f172a" />
 <meta name="description" content="QR 스캔으로 자재 입고/출고/이동을 처리하는 재고 관리 PWA" />
@@ -170,6 +170,27 @@
       </div>
       <div class="scan-context muted" id="scan-context-label"></div>
 
+      <!-- 출고 전용 탭: [자재 검색](기본) / [QR 스캔] -->
+      <div id="out-tab-bar" class="out-tab-bar hidden">
+        <button type="button" class="out-tab is-active" data-tab="search">자재 검색</button>
+        <button type="button" class="out-tab" data-tab="qr">QR 스캔</button>
+      </div>
+
+      <!-- 출고 전용: 자재 검색 목록 (사용자재 기준, 세트 포함, 현재고·대기 표시). 체크 → [선택 자재 담기], 가용 재고 0 → [구매요청] -->
+      <div id="out-search-section" class="out-search-section hidden">
+        <input type="text" id="out-search-input" class="input" placeholder="자재코드 / F CODE / 품명으로 검색" />
+        <input type="text" id="out-spec-search-input" class="input" placeholder="규격 검색" />
+        <div id="out-select-all-row" class="select-all-row hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="out-select-all" />
+            전체 선택
+          </label>
+          <button id="out-bulk-add-btn" class="btn btn-primary btn-small" disabled>선택 자재 담기</button>
+        </div>
+        <div id="out-search-results" class="list"></div>
+      </div>
+
+      <div id="scan-qr-panel">
       <div id="scan-debug-panel" class="scan-debug-panel hidden">
         <div id="scan-debug-health" class="scan-debug-row"></div>
         <div id="scan-debug-raw" class="scan-debug-row"></div>
@@ -209,13 +230,6 @@
 
       <div id="scan-lookup-error" class="scan-error-text hidden"></div>
       <div id="manual-code-matches" class="list"></div>
-
-      <!-- 출고 전용: 자재 검색 목록 (사용자재 기준, 세트 포함, 현재고 표시. 재고 없음은 선택 불가) -->
-      <div id="out-search-section" class="out-search-section hidden">
-        <label class="field-label">자재 검색 출고</label>
-        <input type="text" id="out-search-input" class="input" placeholder="자재코드 / F CODE / 품명으로 검색" />
-        <input type="text" id="out-spec-search-input" class="input" placeholder="규격 검색" />
-        <div id="out-search-results" class="list"></div>
       </div>
 
       <div id="scan-result-card" class="card hidden">
@@ -250,6 +264,12 @@
           <button class="btn-link" id="cart-clear-btn">전체 삭제</button>
         </div>
         <div id="cart-list" class="list"></div>
+        <!-- 출고 특이사항: 담은 자재 전체에 같은 값, [사이트]_출고 시트 비고에 저장. 아래 빠른 버튼은 출고특이사항버튼 시트 -->
+        <div id="out-note-section" class="hidden">
+          <label class="field-label">특이사항</label>
+          <input type="text" id="out-note-input" class="input" placeholder="특이사항 입력 (선택, 예: M14)" />
+          <div id="out-note-buttons" class="out-note-buttons"></div>
+        </div>
       </div>
     </section>
 

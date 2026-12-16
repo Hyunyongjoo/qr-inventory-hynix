@@ -30,21 +30,25 @@ const OUT_FREE = '무상';
 
 const OUT_COND_SHEET_NAME = '출고조건';
 const OUT_COND_HEADERS = ['사이트', '유무상', '명칭템플릿', '추가명칭템플릿', '출고장소', '용도', '설비종류', '출고창고', '출고사유'];
-// 하이닉스는 라인 구분이 없어 명칭에 {라인}을 쓰지 않고, 출고장소는 라인별(출고라인 시트) 대신 '고정:XX'를 쓴다.
-// TODO(출고서식): 하이닉스 ERP 자재 출고등록 서식(명칭·출고장소·출고창고·용도·출고사유)을 담당자에게 받는 중.
-//   아래는 사이트별 임시값이며, 출고장소 'TODO'는 실제 ERP 출고장소가 아니다. 값을 받기 전에는 출고등록.bat(PC 자동등록)을
-//   돌리지 말 것. 이미 만들어진 출고조건 시트는 코드가 덮어쓰지 않으므로 값이 정해지면 시트에서 직접 고친다.
+// 하이닉스는 라인 구분이 없어 명칭에 {라인}을 쓰지 않고, 출고장소는 '고정:XX' 한 값을 쓴다(출고라인 시트는 쓰지 않음).
+// 출고장소 'M14,M16'처럼 쉼표가 있어도 쪼개지 않고 ERP 부서명 그대로 한 값으로 넘긴다(buildOutGroups_ 참고).
+// 명칭 변수: {YYMMDD} = 출고일자 6자리(예 261216), {출고일자} = 8자리(예 20261216).
+// 이미 만들어진 출고조건 시트는 "자재관리 > 출고조건 교체(백업 후)" 메뉴로 이 값으로 바꾼다.
+// TODO(인터뷰): 이천 무상 출고명칭은 임시값(확인 필요).
+// TODO(인터뷰): 용인 출고조건(명칭·출고장소)은 임시값 — 용인 운영 시작 전에 확정.
 const OUT_COND_SEED_ROWS = [
-  ['이천', '유상', '[SCR] 이천 하이닉스 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['이천', '무상', '[SCR] 이천 하이닉스 무상 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['청주', '유상', '[SCR]청주 하이닉스 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['청주', '무상', '[SCR]청주 하이닉스 무상 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['이천', '유상', '[SCR] 이천 하이닉스 유상 {YYMMDD}', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['이천', '무상', '[SCR] 이천 하이닉스 무상 {YYMMDD}', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['청주', '유상', '[SCR]청주 하이닉스 유상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['청주', '무상', '[SCR]청주 하이닉스 무상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['용인', '유상', '[SCR] 용인 하이닉스 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['용인', '무상', '[SCR] 용인 하이닉스 무상 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S']
 ];
+// 키파운드리 출고(출고 시트 비고에 KEY-FOUNDRY): 다른 출고와 묶지 않고 별도 청구서, 명칭 끝에 이 문구.
+const OUT_KEY_FOUNDRY_TITLE_SUFFIX = '(KEY-FOUNDRY)';
 const OUT_LINE_SHEET_NAME = '출고라인';
 const OUT_LINE_HEADERS = ['사이트', 'QR라인값', '명칭표기', 'ERP출고장소', 'ERP라인코드'];
-// TODO(인터뷰): 하이닉스 라인별 명칭표기·ERP출고장소·ERP라인코드. 예: ['이천', 'M10', 'M10', '(출고장소)', '(L코드)']
+// 하이닉스는 라인이 없어 출고라인 시트를 쓰지 않는다(출고장소는 출고조건의 '고정:' 값). 구조만 남겨 둔다.
 const OUT_LINE_SEED_ROWS = [];
 const OUT_COND_CACHE_KEY = 'outConditions:v1';
 const OUT_LINE_CACHE_KEY = 'outLines:v1';
@@ -245,11 +249,15 @@ function buildOutGroups_(site, rows, ctx) {
     }
     const paid = stripSpaces_(r.note).indexOf(OUT_FREE_NOTE_WORD) !== -1 || eq === OUT_FREE_EQUIPMENT ? OUT_FREE : OUT_PAID;
     const lineKey = normalizeLine_(r.line);
-    const gk = r.date + '|' + lineKey + '|' + paid;
+    // 하이닉스 묶음 기준: 사이트 + 출고일자 + 유무상 + 비고(특이사항) + 키파운드리 여부.
+    // 비고가 다르면 청구서를 나눈다(ERP 비고가 품목별인지 건별인지 확인 전이라 안전하게 분리).
+    const noteKey = String(r.note || '').trim().replace(/\s+/g, ' ');
+    const kf = hasKeyFoundryWord_(r.note);
+    const gk = r.date + '|' + lineKey + '|' + paid + '|' + noteKey + '|' + (kf ? 'KF' : '');
     if (isOutRegisteredStatus_(r.out)) registered[gk] = true;
     if (!target || r.qty <= 0) return;
     if (!map[gk]) {
-      map[gk] = { site, date: r.date, lineKey, rawLine: r.line, paid, rows: [] };
+      map[gk] = { site, date: r.date, lineKey, rawLine: r.line, paid, note: noteKey, keyFoundry: kf, rows: [] };
       order.push(gk);
     }
     map[gk].rows.push(r);
@@ -271,7 +279,12 @@ function buildOutGroups_(site, rows, ctx) {
     const loc = String(cond.location || '').trim();
     const fixed = loc.match(/^고정\s*[:：]\s*(.+)$/);
     if (fixed) {
+      // 쉼표가 있어도 쪼개지 않는다(예: 'M14,M16'이 ERP 부서명 하나).
       g.location = fixed[1].trim();
+      if (g.location === 'TODO') {
+        g.error = '출고조건 출고장소가 아직 TODO입니다(출고조건 시트에서 실제 값 입력)';
+        return g;
+      }
     } else if (stripSpaces_(loc) === '라인') {
       if (!line || !line.location) {
         g.error = '출고라인 시트에 라인 없음';
@@ -285,7 +298,11 @@ function buildOutGroups_(site, rows, ctx) {
     const template = g.added && cond.addTemplate ? cond.addTemplate : cond.template;
     g.title = String(template || '')
       .replace(/\{라인\}/g, g.lineName)
-      .replace(/\{출고일자\}/g, g.date.replace(/-/g, ''));
+      .replace(/\{출고일자\}/g, g.date.replace(/-/g, ''))
+      .replace(/\{YYMMDD\}/g, g.date.replace(/-/g, '').slice(2));
+    if (g.keyFoundry) g.title += OUT_KEY_FOUNDRY_TITLE_SUFFIX;
+    // TODO(청주협의): ERP 출고 화면의 비고 입력. PC 프로그램(erp_auto)은 아직 출고 비고를 넣지 않는다 — 화면 구조
+    //   확인 후 구현. 지금은 비고가 다르면 청구서만 나누고, 비고 값은 batch.note로 내려준다(PC는 무시).
     g.fields = Object.assign({}, cond.fields);
     g.items = mergeOutItems_(g.rows, ctx.unitOf);
     return g;
@@ -437,7 +454,7 @@ function outPending_(p) {
     lock.releaseLock();
   }
 
-  ready.sort((a, b) => (a.date + a.site + a.lineKey + a.paid < b.date + b.site + b.lineKey + b.paid ? -1 : 1));
+  ready.sort((a, b) => (a.date + a.site + a.lineKey + a.paid + a.note < b.date + b.site + b.lineKey + b.paid + b.note ? -1 : 1));
   const batches = [];
   ready.slice(0, OUT_PENDING_MAX_BATCHES).forEach(g => {
     try {
@@ -448,6 +465,8 @@ function outPending_(p) {
         date: g.date,
         line: g.lineName,
         paid: g.paid,
+        note: g.note,
+        key_foundry: !!g.keyFoundry,
         title: g.title,
         location: g.location,
         location_code: g.locationCode,
@@ -660,6 +679,50 @@ function markOutManualBeforeStart_() {
   const msg = '출고 시작일(' + start + ') 이전 행 수동등록 표시\n\n' + lines.join('\n');
   Logger.log(msg);
   return msg;
+}
+
+/**
+ * "자재관리 > 출고조건 교체(백업 후)": 지금 출고조건 시트를 '출고조건_백업_YYYYMMDD'로 복사한 뒤
+ * 코드의 OUT_COND_SEED_ROWS(하이닉스 값)로 데이터 행을 모두 바꾼다. 헤더는 OUT_COND_HEADERS로 다시 쓴다.
+ */
+function replaceOutConditions_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lines = [];
+  const lock = scriptLock_();
+  lock.waitLock(30000);
+  try {
+    let sheet = ss.getSheetByName(OUT_COND_SHEET_NAME);
+    if (sheet) {
+      if (sheet.getLastRow() >= 1) {
+        const backup = uniqueSheetName_(ss, OUT_COND_SHEET_NAME + '_백업_' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyyMMdd'));
+        sheet.copyTo(ss).setName(backup);
+        lines.push('백업: ' + backup);
+      }
+      sheet.clear();
+      const aoa = [OUT_COND_HEADERS].concat(OUT_COND_SEED_ROWS);
+      sheet.getRange(1, 1, aoa.length, OUT_COND_HEADERS.length).setNumberFormat('@').setValues(aoa);
+      sheet.getRange(1, 1, 1, OUT_COND_HEADERS.length).setFontWeight('bold').setBackground('#f1f3f4');
+      sheet.setFrozenRows(1);
+    } else {
+      createOutConfigSheet_(OUT_COND_SHEET_NAME, OUT_COND_HEADERS, OUT_COND_SEED_ROWS);
+    }
+    lines.push('출고조건: ' + OUT_COND_SEED_ROWS.length + '행으로 교체');
+    clearOutConfigCache_();
+  } finally {
+    lock.releaseLock();
+  }
+  const msg = '출고조건 교체\n\n' + lines.join('\n');
+  Logger.log(msg);
+  return msg;
+}
+
+function replaceOutConditionsFromMenu() {
+  const ui = SpreadsheetApp.getUi();
+  const ok = ui.alert('출고조건 교체',
+    '출고조건 시트를 백업한 뒤 하이닉스 값(' + OUT_COND_SEED_ROWS.length + '행)으로 바꿉니다. 계속할까요?',
+    ui.ButtonSet.OK_CANCEL);
+  if (ok !== ui.Button.OK) return;
+  ui.alert(replaceOutConditions_());
 }
 
 function setupOutAutomationFromMenu() {

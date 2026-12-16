@@ -895,7 +895,7 @@ def wait_enabled(drv, label, timeout=WAIT):
 # 사이트별 라인별 요청자 (구매요청서 '요청자' = 부서 및 사원조회 창에서 이름 검색 후 선택)
 # 형식: {"이천": {"M10": "홍길동", ...}}. config.json의 "requester_by_line"으로도 덧붙일 수 있다.
 # 서버가 fields.요청자(구매라인 시트)를 보내면 그 값이 우선이다.
-# TODO(인터뷰): 하이닉스 라인별 요청자. 지금은 비어 있음(삼성 화성 표는 뺐음).
+# 하이닉스: 라인 구분이 없어 라인별 요청자는 해당 없음(빈 표 유지).
 REQUESTER_BY_LINE = {}
 for _site, _m in CFG.get("requester_by_line", {}).items():
     REQUESTER_BY_LINE.setdefault(_site, {}).update(_m)
@@ -1046,7 +1046,7 @@ def register_batch(drv, batch):
         put("명칭", batch["title"])
         put("유무상", f.get("유무상"))
         put("유무상상세", f.get("유무상상세"))
-        put("원인부서", f.get("원인부서") or site_cfg.get("원인부서") or CFG.get("default_cause_dept", "TODO"))   # TODO(인터뷰): 하이닉스 원인부서
+        put("원인부서", f.get("원인부서") or site_cfg.get("원인부서") or CFG.get("default_cause_dept", "하이닉스팀"))   # 하이닉스 원인부서 기본값
         who = requester_for(batch)
         if who:
             for attempt in range(3):

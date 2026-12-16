@@ -2,7 +2,7 @@
   "name": "UNISEM CS 자재관리 (Hynix)",
   "short_name": "CS 자재관리 H",
   "description": "QR 스캔으로 자재 입고/출고/이동을 처리하는 재고 관리 앱",
-  "start_url": "./?v=2",
+  "start_url": "./?v=3",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",

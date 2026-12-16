@@ -35,8 +35,8 @@ function setupSpreadsheet() {
     createSheetIfMissing_(ss, site + '_출고', [
       '출고일자', '라인', '자재코드', '자재명', '규격', '단위',
       '출고수량', '담당자', '거래코드', '시간', 'S/N관리여부', 'F CODE', 'S/N', '수량', '라인', '층',
-      '라인구매번호'
-    ], [1]); // 출고일자
+      '라인구매번호', '비고'
+    ], [1]); // 출고일자 (비고 = 출고 특이사항, KEY-FOUNDRY 자동 표기)
 
     // 현재고: 입출고/반납/이관 이벤트마다 직접 증감되는 실제 재고(유일한 기준값).
     // 월초재고: 재고 대사(검증)용 기준값으로만 쓰는 수동 관리 열 — 자동으로 덮어쓰지 않는다.
@@ -91,6 +91,8 @@ function setupSpreadsheet() {
 
   // 세정/수리 버튼 항목 시트 (없거나 비어 있을 때만 초기 항목을 채움)
   setupQuickItemSheet_(ss);
+  // 출고 화면 특이사항 빠른 버튼 시트 (없을 때만 초기값으로 만듦, Code.gs ensureOutNoteButtonSheet_)
+  ensureOutNoteButtonSheet_();
 
   // 사용자(PIN)는 코드에 넣지 않는다(저장소가 public). Users 시트에 직접 입력한다.
   // PIN 열은 서식을 '일반 텍스트'로 바꾼 뒤 입력해야 앞자리 0이 사라지지 않는다.
@@ -692,6 +694,7 @@ function onOpen() {
     .addItem('세정수리항목 시트 만들기', 'setupQuickItemSheetFromMenu')
     .addSeparator()
     .addItem('출고 자동등록 준비(조건 시트·출고번호 열)', 'setupOutAutomationFromMenu')
+    .addItem('출고조건 교체(백업 후)', 'replaceOutConditionsFromMenu')
     .addItem('출고 시작일 이전 행 수동등록 표시', 'markOutManualBeforeStartFromMenu')
     .addToUi();
 }
@@ -722,7 +725,7 @@ function onEdit(e) {
 // 이천 명칭은 "[SCR] 이천 하이닉스 …", 청주 명칭은 "[SCR]청주 하이닉스 …"([SCR] 뒤 띄어쓰기 없음). 용인은 아직 비활성이라 유형 없음.
 // TODO(인터뷰): 유무상/유무상상세 값이 정해지지 않아 '확인필요'로 둔다 — 이 값이면 ERP 등록이 막힌다(PURCHASE_TYPE_REQUIRED_FIELDS).
 //   값이 정해지면 구매유형 시트에서 직접 채운다.
-// TODO(인터뷰): KEY-FOUNDRY 건 유형, 긴급 건 명칭 표기([긴급] 접두어 여부).
+// KEY-FOUNDRY 건은 별도 유형 없음(일반 구매 유형, 청주 C-01). 긴급 건 명칭 표기 TODO는 Erp.gs ERP_URGENT_REASON_SUFFIX 참고.
 const PURCHASE_TYPE_SEED_COLUMNS = [
   '사이트', '유형코드', '구매유형', '기본값', '용도', '유무상', '유무상상세', '원인부서', '사유1', '사유2',
   '기타요청사유', '명칭템플릿', '라인분리'

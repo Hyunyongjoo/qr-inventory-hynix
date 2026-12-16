@@ -40,7 +40,7 @@ const PURCHASE_TYPE_DEFAULT_EQUIPMENT = 'SCRUBBER';
 const ERP_REASON_SAME_AS_TITLE = '명칭과 동일';
 // 긴급 등록 배치는 기타요청사유 끝에 이 문구를 붙인다(명칭은 그대로).
 const ERP_URGENT_REASON_SUFFIX = ' 긴급요망';
-// TODO(인터뷰): 하이닉스 긴급 건 명칭 표기([긴급] 접두어를 명칭에 붙이는지) 확인 후 반영. 지금은 삼성과 같이 사유 끝에만 붙인다.
+// TODO(인터뷰): 하이닉스 긴급 건 명칭 표기([긴급] 접두어를 명칭에 붙이는지) 확인 후 반영. 지금은 기타요청사유 끝 '긴급요망'만 붙인다.
 // TODO(인터뷰): ERP 결재라인(하이닉스 사이트별) 확인 후 PC 프로그램 설정에 반영.
 
 // 구매유형 자동 제안 규칙 시트. 시트를 고치면 코드 수정 없이 반영된다(10분 캐시, 편집 시 onEdit가 캐시 삭제).
@@ -60,14 +60,14 @@ const RULE_KIND = {
 // 더 구체적인 단어(예: '영업무상', 우선순위 30)가 일반 단어('무상', 35)보다 먼저 검사되어야 한다.
 // "자재관리 > 특이사항 단어 규칙 정리" 메뉴가 시트를 이 목록으로 바꾼다.
 // 행 형식: [우선순위, 사이트, '특이사항 단어', 단어, 유형코드, 'Y', 설명]
-// TODO(인터뷰): 하이닉스 구매유형이 정해지면 사이트별 특이사항 단어 규칙을 채운다(삼성 규칙은 뺐음).
+// 하이닉스: 특이사항 단어 규칙 없음(해당 없음). 키파운드리는 규칙이 아니라 구매요청 저장 시 구매후출고로 표시한다(Code.gs submitPurchase_).
 const NOTE_WORD_RULE_ROWS = [];
 // 초기 규칙. 열 순서는 PROPOSAL_RULE_HEADERS와 같다. 시트가 비어 있으면 setupPurchaseTypeSheet가,
 // 이미 있으면 "구매유형 조건표 교체(백업 후)" 메뉴가 이 규칙으로 바꾼다.
 //  - 구매 메뉴 [세정]/[수리] 화면(구매경로 세정/수리) → 유상 세정 / 유상 수리
 //  - [안전용품구매](구매경로 안전용품) → 환경안전용품
 //  - 그 외(일반 구매·출고보충) → 같은 자재의 이전 확정 유형, 없으면 기본값(유상 일반)
-// TODO(인터뷰): KEY-FOUNDRY 건 유형(어떤 유형으로 등록할지) 확인 후 규칙/유형 추가.
+// KEY-FOUNDRY 건은 별도 유형 없이 일반 구매 유형(청주 C-01 유상 일반)으로 제안한다(구매경로만 구매후출고로 바뀜).
 const PROPOSAL_RULE_SEED_ROWS = [
   ...NOTE_WORD_RULE_ROWS,
   [10, '이천', '구매경로', '세정', 'I-02', 'Y', '[세정] 화면 요청 → 유상 세정'],
@@ -243,7 +243,7 @@ function defaultPurchaseType_(site) {
 // 시트가 없으면 처음 읽을 때 아래 초기값으로 만든다(10분 캐시, 편집·캐시 새로고침 메뉴로 바로 반영).
 const PURCHASE_LINE_SHEET_NAME = '구매라인';
 const PURCHASE_LINE_HEADERS = ['사이트', 'QR라인값', '청구서표기', '요청자'];
-// TODO(인터뷰): 하이닉스 라인별 청구서표기·요청자. 예: ['이천', 'M10', 'M10', '홍길동']
+// 하이닉스: 라인 구분이 없어 라인별 청구서표기·요청자는 해당 없음(빈 표 유지).
 const PURCHASE_LINE_SEED_ROWS = [];
 const PURCHASE_LINE_CACHE_KEY = 'purchaseLines:v1';
 
@@ -573,6 +573,8 @@ function routeFromValue_(v) {
   if (z === ruleNorm_(ROUTE_REPLENISH)) return ROUTE_REPLENISH;
   if (z === ruleNorm_(ROUTE_CLEANING)) return ROUTE_CLEANING;
   if (z === ruleNorm_(ROUTE_REPAIR)) return ROUTE_REPAIR;
+  // 구매 후 출고(출고 화면 [구매요청]·키파운드리): Code.gs ROUTE_BUY_THEN_OUT
+  if (z === ruleNorm_(ROUTE_BUY_THEN_OUT)) return ROUTE_BUY_THEN_OUT;
   return '';
 }
 
@@ -981,7 +983,7 @@ function applyNoteWordRules_() {
 // ------------------------- 세부사이트(SUB_SITES) · 구매경로 열 -------------------------
 
 // 세부사이트별로 청구서를 나누는 안전용품 유형(SUB_SITE_SAFETY_SITES 사이트, 라인분리=Y로 바꾼다).
-// TODO(인터뷰): 세부사이트 규칙을 쓰게 되면 해당 유형코드를 넣는다. 지금은 적용 없음.
+// 하이닉스: 세부사이트 해당 없음(적용 없음).
 const SUB_SITE_SPLIT_TYPE_CODES = [];
 
 /**
@@ -1092,7 +1094,7 @@ function setSubSiteLineSplit_() {
 /**
  * 세부사이트 · 구매경로 테스트(시트는 바꾸지 않는다). 삼성 화성 H1~H4 기준으로 만든 테스트라
  * 세부사이트 적용 사이트가 없으면(SUB_SITE_SAFETY_SITES 비어 있음) 실행하지 않는다.
- * TODO(인터뷰): 세부사이트 규칙을 쓰게 되면 아래 테스트 값(사이트·코드)을 하이닉스 기준으로 고친다. 편집기에서 testSubSiteSafetySupply 실행 또는 메뉴.
+ * 하이닉스: 세부사이트 해당 없음 — 이 테스트는 실행하지 않는다(삼성 기준 값 그대로 보관).
  * 실제 사용자재 시트의 안전용품 품목으로 제안을 계산하고, 배치 묶음 키·라인 값 결정을 가짜 행으로 확인한다.
  */
 function testSubSiteSafetySupply_() {
@@ -1159,7 +1161,7 @@ function testSubSiteSafetySupply_() {
 }
 
 // 특이사항 단어 규칙 테스트(일반 라인 요청, 자재코드 없음 → 특이사항 규칙이 안 맞으면 '기본값').
-// TODO(인터뷰): 특이사항 단어 규칙(NOTE_WORD_RULE_ROWS)을 채우면 [사이트, 특이사항, 기대 유형코드] 테스트를 추가한다.
+// 하이닉스: 특이사항 단어 규칙 없음(해당 없음) — 테스트 케이스도 없음.
 function testNoteWordRules_() {
   const cases = [
     ['이천', 'WIRE 교체', '기본값']
@@ -1552,6 +1554,10 @@ function erpUpdateRequests_(body) {
       if (!type.enabled) throw new Error('사용하지 않는 구매유형입니다(' + type.code + '): ' + label);
       if (mode !== 'save' && type.incomplete) {
         throw new Error(type.code + ' ' + type.name + ': 구매유형 시트에서 조건을 채워주세요 (' + type.missing.join(', ') + ')');
+      }
+      // 신규 자재 구매요청(임시 자재코드 NEW-…)은 실제 자재코드로 바꾼 뒤에만 청구서 등록할 수 있다.
+      if (mode !== 'save' && isTempItemCode_(r['자재코드'])) {
+        throw new Error('임시 자재코드(' + r['자재코드'] + ')입니다. 구매발주및입고 시트에서 실제 자재코드로 바꾼 뒤 등록하세요: ' + label);
       }
       // 라인분리=Y 유형은 라인별로 청구서를 나누므로 라인 값이 없는 행은 등록하지 않는다
       // (예: 세부사이트 적용 사이트에서 Users 사이트에 세부사이트가 없는 요청자의 안전용품 요청).

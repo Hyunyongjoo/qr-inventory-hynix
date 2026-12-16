@@ -1033,3 +1033,18 @@ html, body {
 .quick-item-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .quick-item-btn.is-disabled { opacity: 0.45; border-style: dashed; }
 .quick-item-sub { font-size: 0.75em; opacity: 0.75; font-weight: normal; }
+
+/* 하이닉스 3단계: 출고 탭 / 검색 행 / 특이사항 버튼 / 출고 대기 표시 */
+.out-tab-bar { display: flex; gap: 8px; margin: 8px 0 12px; }
+.out-tab { flex: 1; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-weight: 600; }
+.out-tab.is-active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.item-row.is-unavailable .row-main { opacity: 0.6; }
+.out-row-side { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
+.out-note-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.bto-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.bto-tag { font-size: 0.8em; padding: 2px 8px; border-radius: 10px; background: rgba(59, 130, 246, 0.18); color: #93c5fd; font-weight: 600; }
+.bto-tag.bto-waiting { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+.bto-tag.bto-alert { background: rgba(239, 68, 68, 0.25); color: #fca5a5; }
+.bto-tag.bto-kf { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+.bto-tag.bto-converted { background: rgba(137, 150, 176, 0.2); color: var(--text-muted); }
+.inbound-card.inbound-card-waiting { border-left: 4px solid var(--warn); }
