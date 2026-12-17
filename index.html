@@ -99,6 +99,10 @@
           <span class="action-icon">📑</span>
           <span class="action-label">청구서 관리</span>
         </button>
+        <button class="action-btn action-btn-env hidden" id="action-env-collect-btn">
+          <span class="action-icon">🦺</span>
+          <span class="action-label">환경안전 취합</span>
+        </button>
       </div>
     </section>
 
@@ -531,6 +535,30 @@
         <span id="erp-selected-count" class="muted"></span>
       </div>
       <div id="erp-list" class="list"></div>
+    </section>
+
+    <!-- 환경안전 취합 (자재담당자/관리자 전용: [안전용품구매] 취합대기 요청을 모아 한 번에 구매 확정) -->
+    <section id="view-env-collect" class="view hidden">
+      <div class="view-header">
+        <h2>환경안전 취합</h2>
+        <button class="btn-link" id="env-collect-back-btn">← 뒤로</button>
+      </div>
+      <p class="muted" id="env-collect-context"></p>
+      <div class="erp-tabs">
+        <button type="button" class="btn-link" id="env-collect-refresh-btn">새로고침</button>
+      </div>
+      <div class="select-all-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="env-collect-select-all" />
+          전체 선택
+        </label>
+        <span id="env-collect-count" class="muted"></span>
+      </div>
+      <div id="env-collect-list" class="list"></div>
+      <div id="env-collect-footer" class="env-collect-footer hidden">
+        <div id="env-collect-summary" class="env-collect-summary"></div>
+        <button type="button" id="env-collect-confirm-btn" class="btn btn-primary btn-block">취합 구매 확정</button>
+      </div>
     </section>
 
     <!-- 자재 -->

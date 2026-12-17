@@ -138,7 +138,15 @@ function setupQuickItemSheet_(ss) {
 }
 
 function setupQuickItemSheetFromMenu() {
-  SpreadsheetApp.getUi().alert(setupQuickItemSheet_());
+  const msg = setupQuickItemSheet_();
+  clearQuickItemCache_();
+  SpreadsheetApp.getUi().alert(msg);
+}
+
+// "자재관리 > 캐시 비우기" 메뉴: 세정·수리 항목 / 사용자재 / 자재 단위 캐시를 모두 지운다(다음 조회 때 시트를 새로 읽음).
+function clearMaterialCachesFromMenu() {
+  clearMaterialCaches_();
+  SpreadsheetApp.getUi().alert('세정·수리 항목, 사용자재(검색용), 자재 단위 캐시를 비웠습니다. 다음 조회부터 시트를 새로 읽습니다.');
 }
 
 // ------------------------- BQMS → F CODE 헤더 이름 바꾸기 (1회용) -------------------------
@@ -692,6 +700,7 @@ function onOpen() {
     .addSeparator()
     .addItem('BQMS → F CODE 헤더 바꾸기(1회)', 'renameBqmsToFCode')
     .addItem('세정수리항목 시트 만들기', 'setupQuickItemSheetFromMenu')
+    .addItem('캐시 비우기(세정·수리 항목 · 사용자재 · 자재 단위)', 'clearMaterialCachesFromMenu')
     .addSeparator()
     .addItem('출고 자동등록 준비(조건 시트·출고번호 열)', 'setupOutAutomationFromMenu')
     .addItem('출고조건 교체(백업 후)', 'replaceOutConditionsFromMenu')
@@ -701,6 +710,8 @@ function onOpen() {
 
 /**
  * 심플 트리거: 구매유형/유형제안규칙 시트를 편집하면 캐시(10분)를 지워 PWA에 바로 반영되게 한다.
+ * 세정수리항목 / [사이트]_사용자재 / Items 시트를 고치면 자재 목록 캐시(Code.gs MATERIAL_CACHE_SEC)도 지운다.
+ * (시트를 '가져오기'로 통째로 바꾸는 등 onEdit가 실행되지 않는 변경은 "캐시 비우기" 메뉴를 쓰거나 10분 뒤 자동 반영)
  * 다른 시트 편집에는 아무 것도 하지 않는다.
  */
 function onEdit(e) {
@@ -710,6 +721,13 @@ function onEdit(e) {
     else if (name === PROPOSAL_RULE_SHEET_NAME) clearProposalRuleCache_();
     else if (name === OUT_COND_SHEET_NAME || name === OUT_LINE_SHEET_NAME) clearOutConfigCache_();
     else if (name === PURCHASE_LINE_SHEET_NAME) clearPurchaseLineCache_();
+    else if (name === QUICK_ITEM_SHEET_NAME) clearQuickItemCache_();
+    else if (name === 'Items') clearItemUnitCache_();
+    else if (name.slice(-5) === '_사용자재') {
+      const site = name.slice(0, -5);
+      clearUsedMaterialCache_(site);
+      clearQuickItemCache_(site);
+    }
   } catch (err) {
     // 심플 트리거 실패는 무시 (캐시는 10분 뒤 자동 만료)
   }
@@ -723,8 +741,9 @@ function onEdit(e) {
 // 하이닉스 구매유형 조건표(프로젝트 문서 정리 결과). 공통: 설비구분 SCRUBBER, 원인부서 하이닉스팀,
 // 기타요청사유 = 명칭과 동일, 라인분리 N. 명칭의 날짜는 등록일 YYMMDD 6자리({YYMMDD}, Erp.gs erpTemplateValues_).
 // 이천 명칭은 "[SCR] 이천 하이닉스 …", 청주 명칭은 "[SCR]청주 하이닉스 …"([SCR] 뒤 띄어쓰기 없음). 용인은 아직 비활성이라 유형 없음.
-// TODO(인터뷰): 유무상/유무상상세 값이 정해지지 않아 '확인필요'로 둔다 — 이 값이면 ERP 등록이 막힌다(PURCHASE_TYPE_REQUIRED_FIELDS).
-//   값이 정해지면 구매유형 시트에서 직접 채운다.
+// 유무상/유무상상세(4단계 확정): 유상 유형 전부 → 유상 / REPAIR 유상자재, I-04 → 무상 / 유지보수(소모자재),
+//   환경안전(I-05·I-06·C-04) → 무상 / 환경안전용품, I-07 → 무상 / PART 보증기간 무상, C-05 → 무상 / REPAIR 무상자재.
+//   청주 C-04 환경안전용품은 소모품까지 포함해 구매한다. 이미 만든 시트는 "구매유형 조건표 교체(백업 후)" 메뉴로 반영.
 // KEY-FOUNDRY 건은 별도 유형 없음(일반 구매 유형, 청주 C-01). 긴급 건 명칭 표기 TODO는 Erp.gs ERP_URGENT_REASON_SUFFIX 참고.
 const PURCHASE_TYPE_SEED_COLUMNS = [
   '사이트', '유형코드', '구매유형', '기본값', '용도', '유무상', '유무상상세', '원인부서', '사유1', '사유2',
@@ -732,23 +751,26 @@ const PURCHASE_TYPE_SEED_COLUMNS = [
 ];
 // 주간 묶음 등록 유형 코드(삼성용 예: 주차별 CS무상). 하이닉스는 없음.
 const PURCHASE_TYPE_WEEKLY_CODES = [];
-const HX_TBD = '확인필요';
+const HX_PAID = '유상';
+const HX_FREE = '무상';
+const HX_PAID_DETAIL = 'REPAIR 유상자재';
+const HX_ENV_DETAIL = '환경안전용품';
 const HX_DEPT = '하이닉스팀';
 const HX_SAME = '{명칭과 동일}';
 const HX_CONSUMABLE = '소모성자재(볼트,장갑,가스,포장지 등)';
 const PURCHASE_TYPE_SEED_ROWS = [
-  ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 유상자재', 'N'],
-  ['이천', 'I-02', '유상 세정', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 세정품목 발주', 'N'],
-  ['이천', 'I-03', '유상 수리', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 수리품목 발주', 'N'],
-  ['이천', 'I-04', '무상 소모품', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} 소모품', 'N'],
-  ['이천', 'I-05', '환경안전용품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR] 이천 하이닉스 환경안전용품 {YYMMDD} {PART}', 'N'],
-  ['이천', 'I-06', '환경안전 소모품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
-  ['이천', 'I-07', 'CS무상', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS귀책 무상', '설비 WTY OUT 고장 대응', HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
-  ['청주', 'C-01', '유상 일반', 'Y', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART}', 'N'],
-  ['청주', 'C-02', '유상 수리', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 수리', 'N'],
-  ['청주', 'C-03', '유상 세정', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 세정', 'N'],
-  ['청주', 'C-04', '환경안전용품', '', '환경안전용품', HX_TBD, HX_TBD, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR]청주 하이닉스 환경안전용품 {YYMMDD}', 'N'],
-  ['청주', 'C-05', 'CS무상 (W/I)', '', 'A/S자재', HX_TBD, HX_TBD, HX_DEPT, 'CS귀책 무상', '설비 WTY IN 고장 대응', HX_SAME, '[SCR]청주 하이닉스 무상 {YYMMDD} {PART}', 'N']
+  ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 유상자재', 'N'],
+  ['이천', 'I-02', '유상 세정', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 세정품목 발주', 'N'],
+  ['이천', 'I-03', '유상 수리', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 수리품목 발주', 'N'],
+  ['이천', 'I-04', '무상 소모품', '', 'A/S자재', HX_FREE, '유지보수(소모자재)', HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} 소모품', 'N'],
+  ['이천', 'I-05', '환경안전용품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR] 이천 하이닉스 환경안전용품 {YYMMDD} {PART}', 'N'],
+  ['이천', 'I-06', '환경안전 소모품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
+  ['이천', 'I-07', 'CS무상', '', 'A/S자재', HX_FREE, 'PART 보증기간 무상', HX_DEPT, 'CS귀책 무상', '설비 WTY OUT 고장 대응', HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
+  ['청주', 'C-01', '유상 일반', 'Y', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART}', 'N'],
+  ['청주', 'C-02', '유상 수리', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 수리', 'N'],
+  ['청주', 'C-03', '유상 세정', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 세정', 'N'],
+  ['청주', 'C-04', '환경안전용품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR]청주 하이닉스 환경안전용품 {YYMMDD}', 'N'],
+  ['청주', 'C-05', 'CS무상 (W/I)', '', 'A/S자재', HX_FREE, 'REPAIR 무상자재', HX_DEPT, 'CS귀책 무상', '설비 WTY IN 고장 대응', HX_SAME, '[SCR]청주 하이닉스 무상 {YYMMDD} {PART}', 'N']
 ];
 
 // 조건표 행을 { 열이름: 값 } 객체로 만든다(PURCHASE_TYPE_HEADERS의 모든 열 포함).
@@ -1040,6 +1062,7 @@ function syncMaterials_() {
   // 위 구매발주및입고 → 사용자재/Items 동기화가 끝난 뒤 사용자재 → Items 경로를 이어서 실행한다.
   const usedResult = syncUsedMaterialsToItems_(ss, itemsSheet);
   Logger.log(usedResult.logText);
+  clearMaterialCaches_();
   SpreadsheetApp.getUi().alert(message + '\n\n' + usedResult.summary);
 }
 

@@ -36,6 +36,10 @@
   // 구매 라인 선택 화면의 "안전용품구매" 버튼 값. 서버(Code.gs SAFETY_SUPPLY_ZONE)와 일치해야 한다.
   // 안전재고와 달리 라인담당자도 사용할 수 있고, 자재 목록은 사용설비에 "안전용품"이 포함된 자재로 한정된다.
   const SAFETY_SUPPLY_ZONE = '안전용품';
+  // 환경안전 취합(서버 Code.gs ENV_COLLECT_*): [안전용품구매] 요청은 취합대기로 저장되고 [환경안전 취합] 화면에서 한 번에 확정한다.
+  const ENV_COLLECT_WAITING = '취합대기';
+  // [세정]/[수리] 항목 버튼 캐시(사이트별). 구매 메뉴에 들어갈 때 미리 받아 두고, 다음부터 즉시 보여 준 뒤 뒤에서 갱신한다.
+  const QUICK_ITEMS_KEY_PREFIX = 'qr_hx_quick_items_';
 
   const state = {
     user: null,
@@ -98,7 +102,9 @@
     ocrStartAt: 0,
     ocrCandidate: null,
     // 청구서 관리 화면. site: 조회 중인 사이트(서버가 권한으로 결정, 관리자는 선택 가능), pin: 그 화면을 연 사용자
-    erp: { site: null, pin: null, appSite: null, siteList: null, data: null, tab: 'pending', selected: new Set(), typeCode: '', varsDraft: {}, busy: false, loadSeq: 0 }
+    erp: { site: null, pin: null, appSite: null, siteList: null, data: null, tab: 'pending', selected: new Set(), typeCode: '', varsDraft: {}, busy: false, loadSeq: 0 },
+    // 환경안전 취합 화면. selected/excluded: rowIndex, qty: { rowIndex: 수량 }, expanded: 자재코드(펼친 묶음)
+    envCollect: { site: null, data: null, selected: new Set(), excluded: new Set(), qty: {}, expanded: new Set(), busy: false, loadSeq: 0 }
   };
 
   // popstate(뒤로가기) 처리 중 switchView가 다시 history.pushState를 호출해
@@ -133,7 +139,7 @@
     // 새로 받아온 경우)에서 특정 화면의 요소를 찾지 못해 bindXxx() 하나가 실패하더라도,
     // 그 뒤에 이어지는 다른 화면 바인딩과 로그인 화면 진입까지는 막히지 않게 각각 감싸서 실행한다.
     [bindLogin, bindSite, bindNav, bindActions, bindLine, bindOutMode, bindOrderOut, bindHome, bindScan,
-      bindPurchase, bindReturn, bindTransfer, bindErp, bindItems, bindInboundCheck, bindHistory, bindDownload, bindLogout, bindHardRefresh,
+      bindPurchase, bindReturn, bindTransfer, bindErp, bindEnvCollect, bindItems, bindInboundCheck, bindHistory, bindDownload, bindLogout, bindHardRefresh,
       bindBackNavigation, bindPullToRefreshGuard, bindOcr
     ].forEach((bindFn) => {
       try {
@@ -273,6 +279,7 @@
     $('#worker-name').textContent = state.user.name + (state.user.role ? ` (${state.user.role})` : '');
     $('#action-transfer-btn').classList.toggle('hidden', !canManageInbound());
     $('#action-erp-btn').classList.toggle('hidden', !canUseErp());
+    $('#action-env-collect-btn').classList.toggle('hidden', !canManageInbound());
 
     const savedSite = localStorage.getItem(SITE_KEY);
     state.site = SITES.includes(savedSite) ? savedSite : null;
@@ -305,6 +312,7 @@
       $('#worker-name').textContent = user.name + (user.role ? ` (${user.role})` : '');
       $('#action-transfer-btn').classList.toggle('hidden', !canManageInbound());
       $('#action-erp-btn').classList.toggle('hidden', !canUseErp());
+      $('#action-env-collect-btn').classList.toggle('hidden', !canManageInbound());
     } catch (_) { /* 저장된 로그인 정보 유지 */ }
   }
 
@@ -356,6 +364,8 @@
       state.scanZone = null;
       switchView('line');
       renderLineButtons();
+      // [세정]/[수리] 항목을 미리 받아 둔다(버튼을 누르기 전에 캐시가 채워지도록, 실패해도 조용히 넘어간다).
+      prefetchQuickItems(state.site);
     } else if (type === 'OUT') {
       // 하이닉스는 출고 라인 구분이 없어 바로 출고 화면으로 간다(라인 값은 빈칸).
       state.scanZone = '';
@@ -518,6 +528,7 @@
     if (name === 'history') loadHistory();
     if (name === 'inbound') enterInboundCheck();
     if (name === 'download') enterDownloadView();
+    if (name === 'env-collect') enterEnvCollect();
 
     state.currentView = name;
     if (name === 'erp') enterErp();
@@ -1415,7 +1426,8 @@
         <label class="field-label">필요일자 (선택)</label>
         <input type="date" id="bto-date" class="input" />
         <label class="field-label">특이사항 (선택)</label>
-        <input type="text" id="bto-note" class="input" placeholder="예: 키파운드리, M14" />
+        <input type="text" id="bto-note" class="input" placeholder="예: 무상, 키파운드리, M14" value="${escapeHtml(($('#out-note-input') || {}).value || '')}" />
+        <p class="muted">특이사항에 '무상'이 있으면 무상으로 구매하고, 입고 후 출고할 때도 무상으로 출고됩니다.</p>
         <div class="modal-actions">
           <button class="btn btn-secondary" id="bto-cancel">취소</button>
           <button class="btn btn-primary" id="bto-confirm">구매요청</button>
@@ -1451,7 +1463,7 @@
         <label class="field-label">필요일자 (선택)</label>
         <input type="date" id="new-item-date" class="input" />
         <label class="field-label">특이사항 (선택)</label>
-        <input type="text" id="new-item-note" class="input" />
+        <input type="text" id="new-item-note" class="input" placeholder="예: 무상, 키파운드리" value="${escapeHtml(($('#out-note-input') || {}).value || '')}" />
         <div class="modal-actions">
           <button class="btn btn-secondary" id="new-item-cancel">취소</button>
           <button class="btn btn-primary" id="new-item-confirm">구매요청</button>
@@ -1484,7 +1496,9 @@
       } else {
         const d = result.data || {};
         const list = (d.items || []).map((x) => `${x.itemName || x.itemId} ${x.qty}개`).join(', ');
-        toast(`구매요청(구매 후 출고) 등록: ${list || (d.count || 0) + '건'}. 입고되면 입고확인 화면에 '출고 대기'로 표시됩니다.`, 'success');
+        toast(`구매요청(구매 후 출고) 등록: ${list || (d.count || 0) + '건'}. 입고되면 입고확인 화면에 '출고 대기'로 표시됩니다.` +
+          (d.free ? ' 특이사항 무상: 출고도 무상으로 등록됩니다.' : '') +
+          (d.collected ? ` 환경안전 자재 ${d.collected}건은 취합대기로 저장했습니다.` : ''), 'success');
       }
       updateOfflineBadge();
     } catch (err) {
@@ -1784,32 +1798,88 @@
     return state.purchaseKind === ROUTE_CLEANING || state.purchaseKind === ROUTE_REPAIR;
   }
 
+  // ---- [세정]/[수리] 항목 캐시: 메모리 + localStorage(qr_hx_quick_items_<사이트>) ----
+  const quickItemsFetches = {};
+
+  function readQuickItemsCache(site) {
+    try {
+      const v = JSON.parse(localStorage.getItem(QUICK_ITEMS_KEY_PREFIX + site) || 'null');
+      return v && v.data && typeof v.data === 'object' ? v.data : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 서버에서 두 구분(세정·수리)을 한 번에 받아 localStorage에 저장한다. 같은 사이트 요청이 진행 중이면 그 요청을 같이 기다린다.
+  // 서버가 아직 quickItemsAll을 모르면(새 버전 배포 전) 구분별 예전 API로 대신 받는다.
+  function fetchQuickItemsAll(site) {
+    if (quickItemsFetches[site]) return quickItemsFetches[site];
+    const p = Api.get('quickItemsAll', { site })
+      .catch(async (err) => {
+        if (!/알 수 없는 action/.test(err.message || '')) throw err;
+        const [c, r] = await Promise.all([
+          Api.get('quickItems', { site, kind: ROUTE_CLEANING }),
+          Api.get('quickItems', { site, kind: ROUTE_REPAIR })
+        ]);
+        return { [ROUTE_CLEANING]: c, [ROUTE_REPAIR]: r };
+      })
+      .then((data) => {
+        try { localStorage.setItem(QUICK_ITEMS_KEY_PREFIX + site, JSON.stringify({ at: Date.now(), data })); } catch (_) {}
+        return data;
+      })
+      .finally(() => { delete quickItemsFetches[site]; });
+    quickItemsFetches[site] = p;
+    return p;
+  }
+
+  function prefetchQuickItems(site) {
+    if (!site) return;
+    fetchQuickItemsAll(site).catch(() => { /* 진입 시 다시 시도한다 */ });
+  }
+
   // 세정수리항목 시트에서 이 사이트·구분의 항목 버튼을 읽어 그린다. 자재코드가 사용자재 시트에 없는 항목은 비활성.
+  // 저장된 항목이 있으면 바로 그리고, 뒤에서 조용히 새로 받아 바뀐 경우에만 다시 그린다.
   async function loadQuickItems() {
     const el = $('#purchase-quick-items');
     const kind = state.purchaseKind;
-    state.quickItems = [];
-    el.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
-    try {
-      const items = await Api.get('quickItems', { site: state.site, kind });
-      if (state.purchaseKind !== kind || state.currentView !== 'purchase') return;
-      state.quickItems = items;
-      if (!items.length) {
-        el.innerHTML = `<div class="empty-state">등록된 항목이 없습니다. ('세정수리항목' 시트에 ${escapeHtml(kind)} 항목을 추가하세요)</div>`;
-        return;
-      }
-      el.innerHTML = `<div class="site-grid quick-item-grid">${items.map((it, i) => `
-        <button type="button" class="site-btn quick-item-btn${it.valid ? '' : ' is-disabled'}" data-idx="${i}" ${it.valid ? '' : 'aria-disabled="true"'}>
-          ${escapeHtml(it.label)}
-          <small class="quick-item-sub">${it.valid ? escapeHtml(it.itemId) : '사용자재에 없음'}</small>
-        </button>`).join('')}</div>
-        ${items.some((it) => !it.valid) ? `<p class="muted">회색 버튼은 자재코드가 ${escapeHtml(state.site)}_사용자재 시트에 없어 담을 수 없습니다.</p>` : ''}`;
-      $$('.quick-item-btn', el).forEach((btn) => {
-        btn.addEventListener('click', () => addQuickItemToCart(state.quickItems[Number(btn.dataset.idx)]));
-      });
-    } catch (err) {
-      renderApiError_(el, err, loadQuickItems);
+    const site = state.site;
+    const stillHere = () => state.purchaseKind === kind && state.site === site && state.currentView === 'purchase';
+    const cached = readQuickItemsCache(site);
+    let shownJson = null;
+    if (cached && Array.isArray(cached[kind])) {
+      renderQuickItems(cached[kind], kind);
+      shownJson = JSON.stringify(cached[kind]);
+    } else {
+      state.quickItems = [];
+      el.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
     }
+    try {
+      const data = await fetchQuickItemsAll(site);
+      if (!stillHere()) return;
+      const items = (data && data[kind]) || [];
+      if (JSON.stringify(items) !== shownJson) renderQuickItems(items, kind);
+    } catch (err) {
+      if (!stillHere()) return;
+      if (shownJson === null) renderApiError_(el, err, loadQuickItems);
+    }
+  }
+
+  function renderQuickItems(items, kind) {
+    const el = $('#purchase-quick-items');
+    state.quickItems = items;
+    if (!items.length) {
+      el.innerHTML = `<div class="empty-state">등록된 항목이 없습니다. ('세정수리항목' 시트에 ${escapeHtml(kind)} 항목을 추가하세요)</div>`;
+      return;
+    }
+    el.innerHTML = `<div class="site-grid quick-item-grid">${items.map((it, i) => `
+      <button type="button" class="site-btn quick-item-btn${it.valid ? '' : ' is-disabled'}" data-idx="${i}" ${it.valid ? '' : 'aria-disabled="true"'}>
+        ${escapeHtml(it.label)}
+        <small class="quick-item-sub">${it.valid ? escapeHtml(it.itemId) : '사용자재에 없음'}</small>
+      </button>`).join('')}</div>
+      ${items.some((it) => !it.valid) ? `<p class="muted">회색 버튼은 자재코드가 ${escapeHtml(state.site)}_사용자재 시트에 없어 담을 수 없습니다.</p>` : ''}`;
+    $$('.quick-item-btn', el).forEach((btn) => {
+      btn.addEventListener('click', () => addQuickItemToCart(state.quickItems[Number(btn.dataset.idx)]));
+    });
   }
 
   // 항목 버튼 한 번 = 담은 목록에 1개. 이미 담긴 자재면 같은 줄의 수량을 1 늘린다.
@@ -2169,7 +2239,10 @@
       if (result.queued) {
         toast('오프라인 상태입니다. 온라인 복귀 시 자동으로 등록됩니다.', '');
       } else {
-        toast(`구매요청 ${state.purchaseCart.length}건이 등록되었습니다.`, 'success');
+        const collected = (result.data && result.data.collected) || 0;
+        toast(collected
+          ? `구매요청 ${state.purchaseCart.length}건이 등록되었습니다. 환경안전 취합대기 ${collected}건은 자재담당자가 모아서 한 번에 구매합니다.`
+          : `구매요청 ${state.purchaseCart.length}건이 등록되었습니다.`, 'success');
         if (result.data && result.data.keyFoundry) {
           toast('키파운드리 건이라 구매 후 출고로 등록했습니다. 입고되면 입고확인 화면에 출고 대기로 표시됩니다.', '');
         }
@@ -3534,9 +3607,10 @@
   // ------------------------- 입고확인 -------------------------
 
   // 상단 건수 표시 순서 + 각 상태의 배지/타일 색상 접미사(css의 po-status-*, summary-* 클래스와 대응).
-  const INBOUND_STATUS_KEYS = ['재고확인중', '구매대기', '구매보류', '구매완료', '부분입고', '입고완료', '재고사용', '부분출고', '출고완료'];
+  const INBOUND_STATUS_KEYS = ['재고확인중', '취합대기', '구매대기', '구매보류', '구매완료', '부분입고', '입고완료', '재고사용', '부분출고', '출고완료'];
   const INBOUND_STATUS_SUFFIX = {
     '재고확인중': 'checking',
+    '취합대기': 'collect',
     '구매대기': 'waiting',
     '구매보류': 'hold',
     '구매완료': 'applied',
@@ -4033,16 +4107,16 @@
   // 구매완료(부분입고/입고완료 포함)·출고완료로 넘어간 건은 취소할 수 없다.
   function canCancelInbound(r) {
     if (canManageInbound()) {
-      return r.status === '재고확인중' || r.status === '구매대기' || r.status === '재고사용';
+      return r.status === '재고확인중' || r.status === ENV_COLLECT_WAITING || r.status === '구매대기' || r.status === '재고사용';
     }
     const isOwner = !!(state.user && r.requester && String(state.user.name).trim() === String(r.requester).trim());
-    return isOwner && r.status === '재고확인중';
+    return isOwner && (r.status === '재고확인중' || r.status === ENV_COLLECT_WAITING);
   }
 
   // "수량 변경" 버튼: 아직 구매요청번호가 등록되지 않은(재고확인중/구매대기) 요청에만 표시하고,
   // 신청자 본인 또는 자재담당자/관리자에게만 보여준다.
   function canEditRequestedQty(r) {
-    if (r.status !== '재고확인중' && r.status !== '구매대기') return false;
+    if (r.status !== '재고확인중' && r.status !== '구매대기' && r.status !== ENV_COLLECT_WAITING) return false;
     const isOwner = !!(state.user && r.requester && String(state.user.name).trim() === String(r.requester).trim());
     return isOwner || canManageInbound();
   }
@@ -4091,7 +4165,9 @@
     //  - 재고사용/구매보류로 이미 전환된 건은 그 버튼 자신만 잠그고(선택됨 표시), 나머지 둘은
     //    열어 두어 언제든 다시 전환할 수 있게 한다.
     // 안전재고 건은 재고사용/구매필요/구매보류 3개 버튼을 모두 잠근다.
-    const stockActionsLocked = isSafetyStock || STOCK_USAGE_LOCKED_STATUSES.indexOf(r.status) !== -1;
+    // 환경안전 취합 건(취합번호가 붙었거나, [안전용품구매]·출고 [구매요청]으로 들어온 취합대기)은 [환경안전 취합] 화면에서 처리한다.
+    const isEnvCollectLocked = !!r.collectNo || (r.status === ENV_COLLECT_WAITING && r.buyThenOut);
+    const stockActionsLocked = isSafetyStock || isEnvCollectLocked || STOCK_USAGE_LOCKED_STATUSES.indexOf(r.status) !== -1;
     const disableStockUsedBtn = stockActionsLocked || (r.status === '재고사용' && isStockUsed);
     const disablePurchaseNeededBtn = stockActionsLocked;
     const disableOnHoldBtn = stockActionsLocked || (r.status === '구매보류' && isOnHold);
@@ -4147,6 +4223,7 @@
           ${r.requestDate ? `<span>요청일자 ${formatPoDate(r.requestDate)}</span>` : ''}
           ${(r.route || r.zone) ? `<span>· ${escapeHtml(r.route || r.zone)}</span>` : ''}
           ${r.requester ? `<span>· ${escapeHtml(r.requester)}</span>` : ''}
+          ${r.collectNo ? `<span>· ${escapeHtml(r.collectNo)}</span>` : ''}
         </div>
         <div class="inbound-card-top">
           <div class="row-main">
@@ -4187,7 +4264,9 @@
 
     try {
       const updatedRow = await Api.post('updateStockUsage', { site: state.site, rowIndex, value, pin: state.user.pin });
-      toast(`${label} 처리되었습니다.`, 'success');
+      toast(updatedRow && updatedRow.status === ENV_COLLECT_WAITING
+        ? `${label} 처리: 환경안전 자재라 취합대기로 보냈습니다([환경안전 취합] 화면에서 확정).`
+        : `${label} 처리되었습니다.`, 'success');
       updateInboundRowInPlace(updatedRow);
     } catch (err) {
       updateInboundRowInPlace(original);
@@ -5127,6 +5206,291 @@
   // 자재담당자/관리자 전용. 구매대기(구매필요 확정) 건에 구매유형을 지정하고, 버튼을 눌렀을 때만
   // ERP상태=대기로 바꾼다. 실제 ERP 등록은 사이트별 사무실 PC 프로그램이 가져가서 처리한다(Erp.gs).
 
+  // ------------------------- 환경안전 취합 -------------------------
+  // [안전용품구매]로 들어온 요청(취합대기)을 자재별로 묶어 보여 주고, 고른 요청을 한 번에 [취합 구매 확정]한다.
+  // 확정하면 서버가 취합번호(취합-이천-261217-1)를 넣고 구매대기로 바꾼다 → 청구서 관리에서 취합번호 하나 = 청구서 1건.
+  //  - [제외]: 이번 취합에서 빼고 다음 취합으로 넘긴다(시트는 그대로 취합대기, 이 화면에서만 표시 — 새로고침하면 다시 후보).
+  //  - [취소]: 요청 자체를 취소한다(cancelPurchase, 입고확인 화면의 취소와 같음).
+  const ENV_KIND_LABEL = { safety: '환경안전용품', consumable: '소모품', mixed: '환경안전용품+소모품' };
+
+  function bindEnvCollect() {
+    $('#action-env-collect-btn').addEventListener('click', () => switchView('env-collect'));
+    $('#env-collect-back-btn').addEventListener('click', () => switchView('actions'));
+    $('#env-collect-refresh-btn').addEventListener('click', () => loadEnvCollect(true));
+    $('#env-collect-select-all').addEventListener('change', (e) => {
+      envCollectRows().forEach((r) => {
+        if (state.envCollect.excluded.has(r.rowIndex)) return;
+        if (e.target.checked) state.envCollect.selected.add(r.rowIndex);
+        else state.envCollect.selected.delete(r.rowIndex);
+      });
+      renderEnvCollect();
+    });
+    $('#env-collect-confirm-btn').addEventListener('click', confirmEnvCollect);
+    const list = $('#env-collect-list');
+    list.addEventListener('change', (e) => {
+      const ec = state.envCollect;
+      const groupCb = e.target.closest('.env-group-check');
+      if (groupCb) {
+        envCollectGroupRows(groupCb.dataset.item).forEach((r) => {
+          if (ec.excluded.has(r.rowIndex)) return;
+          if (groupCb.checked) ec.selected.add(r.rowIndex);
+          else ec.selected.delete(r.rowIndex);
+        });
+        renderEnvCollect();
+        return;
+      }
+      const reqCb = e.target.closest('.env-req-check');
+      if (reqCb) {
+        const idx = Number(reqCb.dataset.row);
+        if (reqCb.checked) ec.selected.add(idx);
+        else ec.selected.delete(idx);
+        renderEnvCollect();
+        return;
+      }
+      const qtyInput = e.target.closest('.env-req-qty');
+      if (qtyInput) {
+        const idx = Number(qtyInput.dataset.row);
+        const v = Number(qtyInput.value);
+        if (!v || v <= 0) {
+          toast('수량은 0보다 커야 합니다.', 'error');
+          delete ec.qty[idx];
+        } else {
+          ec.qty[idx] = v;
+        }
+        renderEnvCollect();
+      }
+    });
+    list.addEventListener('click', (e) => {
+      const ec = state.envCollect;
+      const toggle = e.target.closest('.env-group-toggle');
+      if (toggle) {
+        const item = toggle.dataset.item;
+        if (ec.expanded.has(item)) ec.expanded.delete(item);
+        else ec.expanded.add(item);
+        renderEnvCollect();
+        return;
+      }
+      const ex = e.target.closest('.env-req-exclude');
+      if (ex) {
+        const idx = Number(ex.dataset.row);
+        if (ec.excluded.has(idx)) {
+          ec.excluded.delete(idx);
+        } else {
+          ec.excluded.add(idx);
+          ec.selected.delete(idx);
+        }
+        renderEnvCollect();
+        return;
+      }
+      const cancel = e.target.closest('.env-req-cancel');
+      if (cancel) cancelEnvCollectRow(Number(cancel.dataset.row));
+    });
+  }
+
+  function enterEnvCollect() {
+    if (!canManageInbound()) {
+      $('#env-collect-list').innerHTML = `<div class="empty-state">자재담당자·관리자만 사용할 수 있습니다.</div>`;
+      $('#env-collect-footer').classList.add('hidden');
+      return;
+    }
+    // 사이트가 바뀌었으면 선택·제외·수량 조정을 비운다(같은 사이트로 다시 들어오면 제외 표시는 유지).
+    if (state.envCollect.site !== state.site) {
+      state.envCollect = { site: state.site, data: null, selected: new Set(), excluded: new Set(), qty: {}, expanded: new Set(), busy: false, loadSeq: state.envCollect.loadSeq };
+    }
+    $('#env-collect-context').textContent = `${state.site} · [안전용품구매] 취합대기 요청 — 고른 요청을 한 번에 구매(취합번호 하나 = 청구서 1건)합니다. 입고되면 요청자에게 바로 출고합니다.`;
+    renderEnvCollect();
+    loadEnvCollect(false);
+  }
+
+  async function loadEnvCollect(manual) {
+    if (!state.user || !state.site) return;
+    const ec = state.envCollect;
+    const seq = ++ec.loadSeq;
+    const site = state.site;
+    if (!ec.data) $('#env-collect-list').innerHTML = `<div class="empty-state">불러오는 중...</div>`;
+    try {
+      const data = await Api.post('envCollectList', { site, pin: state.user.pin });
+      if (seq !== state.envCollect.loadSeq || state.site !== site) return;
+      const firstLoad = !ec.data;
+      ec.data = data;
+      const valid = new Set(data.rows.map((r) => r.rowIndex));
+      ec.selected = new Set([...ec.selected].filter((i) => valid.has(i)));
+      ec.excluded = new Set([...ec.excluded].filter((i) => valid.has(i)));
+      Object.keys(ec.qty).forEach((k) => { if (!valid.has(Number(k))) delete ec.qty[k]; });
+      // 처음 열면 (제외하지 않은) 모든 요청을 골라 둔다.
+      if (firstLoad) data.rows.forEach((r) => { if (!ec.excluded.has(r.rowIndex)) ec.selected.add(r.rowIndex); });
+      renderEnvCollect();
+      if (manual) toast('새로고침했습니다.', '');
+    } catch (err) {
+      if (seq !== state.envCollect.loadSeq) return;
+      renderApiError_($('#env-collect-list'), err, () => loadEnvCollect(true));
+      $('#env-collect-footer').classList.add('hidden');
+    }
+  }
+
+  function envCollectRows() {
+    return (state.envCollect.data && state.envCollect.data.rows) || [];
+  }
+
+  function envCollectGroupRows(itemId) {
+    return envCollectRows().filter((r) => r.itemId === itemId);
+  }
+
+  function envCollectQty(r) {
+    const v = state.envCollect.qty[r.rowIndex];
+    return v != null ? v : r.qty;
+  }
+
+  // 이천: 환경안전용품만 I-05 / 소모품만 I-04 / 섞이면 I-06, 청주: C-04 (서버 Erp.gs envCollectTypeCode_와 같은 규칙, 확정은 서버가 정한다).
+  function envCollectTypePreview(rows) {
+    const data = state.envCollect.data;
+    const map = data && data.typeCodes;
+    if (!map || !rows.length) return null;
+    let safety = false;
+    let consumable = false;
+    rows.forEach((r) => {
+      if (r.kind === 'safety' || r.kind === 'mixed') safety = true;
+      if (r.kind === 'consumable' || r.kind === 'mixed') consumable = true;
+    });
+    const code = safety && consumable ? map.mixed : consumable ? map.consumable : safety ? map.safety : '';
+    if (!code) return null;
+    const t = (data.types || []).find((x) => x.code === code);
+    return { code, name: t ? t.name : '', missing: !t, incomplete: !!(t && t.incomplete) };
+  }
+
+  function renderEnvCollect() {
+    const ec = state.envCollect;
+    const listEl = $('#env-collect-list');
+    const rows = envCollectRows();
+    const selectable = rows.filter((r) => !ec.excluded.has(r.rowIndex));
+    $('#env-collect-select-all').checked = selectable.length > 0 && selectable.every((r) => ec.selected.has(r.rowIndex));
+    if (!ec.data) {
+      $('#env-collect-count').textContent = '';
+      $('#env-collect-footer').classList.add('hidden');
+      return;
+    }
+    // 자재별 묶음(처음 요청한 순서).
+    const groups = [];
+    const byItem = {};
+    rows.forEach((r) => {
+      if (!byItem[r.itemId]) {
+        byItem[r.itemId] = { itemId: r.itemId, itemName: r.itemName, spec: r.spec, equipment: r.equipment, kind: r.kind, rows: [] };
+        groups.push(byItem[r.itemId]);
+      }
+      byItem[r.itemId].rows.push(r);
+    });
+    $('#env-collect-count').textContent = `자재 ${groups.length}종 · 요청 ${rows.length}건` +
+      (ec.excluded.size ? ` · 제외 ${ec.excluded.size}건` : '');
+    if (!rows.length) {
+      listEl.innerHTML = `<div class="empty-state">취합대기 요청이 없습니다.</div>`;
+      $('#env-collect-footer').classList.add('hidden');
+      return;
+    }
+    listEl.innerHTML = groups.map((g) => {
+      const active = g.rows.filter((r) => !ec.excluded.has(r.rowIndex));
+      const picked = active.filter((r) => ec.selected.has(r.rowIndex));
+      const total = picked.reduce((n, r) => n + Number(envCollectQty(r)), 0);
+      const allQty = g.rows.reduce((n, r) => n + Number(envCollectQty(r)), 0);
+      const requesters = [...new Set(g.rows.map((r) => r.requester).filter(Boolean))];
+      const dates = g.rows.map((r) => r.requestDate).filter(Boolean).sort();
+      const dateText = dates.length ? (dates[0] === dates[dates.length - 1] ? dates[0] : `${dates[0]} ~ ${dates[dates.length - 1]}`) : '';
+      const open = ec.expanded.has(g.itemId);
+      const checked = active.length > 0 && active.every((r) => ec.selected.has(r.rowIndex));
+      const reqs = open ? `<div class="env-req-list">${g.rows.map((r) => {
+        const excluded = ec.excluded.has(r.rowIndex);
+        const notes = [r.note1, r.note2].filter(Boolean).join(' / ');
+        return `
+          <div class="env-req${excluded ? ' is-excluded' : ''}">
+            <input type="checkbox" class="env-req-check" data-row="${r.rowIndex}" ${ec.selected.has(r.rowIndex) ? 'checked' : ''} ${excluded ? 'disabled' : ''} />
+            <div class="env-req-main">
+              ${escapeHtml(r.requester || '-')} · ${escapeHtml(r.requestDate || '')}${r.dueDate ? ' · 필요 ' + escapeHtml(r.dueDate) : ''}
+              ${r.buyThenOut ? '' : ' · <span class="muted">재고 채우기</span>'}
+              ${notes ? `<div class="env-req-note">${escapeHtml(notes)}</div>` : ''}
+              ${excluded ? '<div class="muted">다음 취합으로 넘김</div>' : ''}
+            </div>
+            <input type="number" min="1" inputmode="numeric" class="input env-req-qty" data-row="${r.rowIndex}" value="${escapeHtml(envCollectQty(r))}" ${excluded ? 'disabled' : ''} />
+            <button type="button" class="btn btn-small btn-secondary env-req-exclude" data-row="${r.rowIndex}">${excluded ? '되돌리기' : '제외'}</button>
+            <button type="button" class="btn btn-small btn-danger env-req-cancel" data-row="${r.rowIndex}">취소</button>
+          </div>`;
+      }).join('')}</div>` : '';
+      return `
+        <div class="card env-group${picked.length ? ' is-selected' : ''}">
+          <div class="env-group-head">
+            <input type="checkbox" class="env-group-check" data-item="${escapeHtml(g.itemId)}" ${checked ? 'checked' : ''} ${active.length ? '' : 'disabled'} />
+            <div class="env-group-main">
+              <div class="env-group-title">${escapeHtml(g.itemName || g.itemId)}</div>
+              <div class="env-group-sub">${escapeHtml(g.itemId)}${g.spec ? ' · ' + escapeHtml(g.spec) : ''}${g.equipment ? ' · ' + escapeHtml(g.equipment) : ''}</div>
+              <div class="env-group-sub">요청 ${g.rows.length}건${picked.length !== g.rows.length ? ` (선택 ${picked.length})` : ''} · ${escapeHtml(requesters.join(', ') || '-')}${dateText ? ' · ' + escapeHtml(dateText) : ''}</div>
+              <button type="button" class="btn-link env-group-toggle" data-item="${escapeHtml(g.itemId)}">${open ? '▲ 접기' : '▼ 개별 요청 보기 · 수량 조정'}</button>
+            </div>
+            <div class="env-group-total" title="선택한 요청 합계 / 전체">${total.toLocaleString()}${total !== allQty ? `<span class="muted"> / ${allQty.toLocaleString()}</span>` : ''}</div>
+          </div>
+          ${reqs}
+        </div>`;
+    }).join('');
+
+    const pickedRows = rows.filter((r) => ec.selected.has(r.rowIndex) && !ec.excluded.has(r.rowIndex));
+    const footer = $('#env-collect-footer');
+    footer.classList.remove('hidden');
+    const preview = envCollectTypePreview(pickedRows);
+    const itemCount = new Set(pickedRows.map((r) => r.itemId)).size;
+    const sumEl = $('#env-collect-summary');
+    const warn = preview && (preview.missing || preview.incomplete);
+    sumEl.classList.toggle('is-warn', !!warn);
+    sumEl.innerHTML = pickedRows.length
+      ? `선택 ${pickedRows.length}건 (자재 ${itemCount}종) · 구매유형 ${preview ? escapeHtml(preview.code + (preview.name ? ' ' + preview.name : '')) : '정할 수 없음(사용설비 확인)'}` +
+        (preview && preview.missing ? ' — 구매유형 시트에 없음' : '') + (preview && preview.incomplete ? ' — 조건 미완성(구매유형 시트 확인)' : '')
+      : '확정할 요청을 고르세요.';
+    $('#env-collect-confirm-btn').disabled = !pickedRows.length || ec.busy;
+  }
+
+  async function confirmEnvCollect() {
+    const ec = state.envCollect;
+    if (ec.busy) return;
+    const rows = envCollectRows().filter((r) => ec.selected.has(r.rowIndex) && !ec.excluded.has(r.rowIndex));
+    if (!rows.length) { toast('확정할 요청을 고르세요.', 'error'); return; }
+    const bad = rows.find((r) => !(Number(envCollectQty(r)) > 0));
+    if (bad) { toast(`수량을 확인하세요: ${bad.itemName || bad.itemId}`, 'error'); return; }
+    const preview = envCollectTypePreview(rows);
+    const itemCount = new Set(rows.map((r) => r.itemId)).size;
+    const left = envCollectRows().length - rows.length;
+    if (!confirm(`${state.site} 환경안전 취합 구매를 확정할까요?\n\n요청 ${rows.length}건 · 자재 ${itemCount}종` +
+      (preview ? `\n구매유형: ${preview.code} ${preview.name || ''}` : '') +
+      (left > 0 ? `\n고르지 않은 ${left}건은 취합대기로 남습니다.` : '') +
+      '\n\n확정하면 청구서 관리에 구매대기로 올라갑니다(취합번호 하나 = 청구서 1건).')) return;
+    ec.busy = true;
+    renderEnvCollect();
+    try {
+      const res = await Api.post('envCollectConfirm', {
+        site: state.site, pin: state.user.pin,
+        items: rows.map((r) => ({ rowIndex: r.rowIndex, itemId: r.itemId, qty: Number(envCollectQty(r)) }))
+      });
+      toast(`취합 확정: ${res.collectNo} · ${res.typeCode} ${res.typeName || ''} · ${res.count}건. 청구서 관리에서 등록하세요.` +
+        (res.typeIncomplete ? ' (구매유형 조건 미완성 — 구매유형 시트 확인)' : ''), 'success');
+      rows.forEach((r) => { ec.selected.delete(r.rowIndex); delete ec.qty[r.rowIndex]; });
+    } catch (err) {
+      toast(err.message || '취합 확정 중 오류가 발생했습니다.', 'error');
+    } finally {
+      ec.busy = false;
+      loadEnvCollect(false);
+    }
+  }
+
+  async function cancelEnvCollectRow(rowIndex) {
+    const r = envCollectRows().find((x) => x.rowIndex === rowIndex);
+    if (!r) return;
+    if (!confirm(`이 요청을 취소할까요?\n\n${r.itemName || r.itemId} ${envCollectQty(r)}개 · ${r.requester || ''}`)) return;
+    try {
+      await Api.post('cancelPurchase', { site: state.site, rowIndex, pin: state.user.pin });
+      toast('요청을 취소했습니다.', 'success');
+      state.envCollect.selected.delete(rowIndex);
+      state.envCollect.excluded.delete(rowIndex);
+    } catch (err) {
+      toast(err.message || '취소 중 오류가 발생했습니다.', 'error');
+    }
+    loadEnvCollect(false);
+  }
+
   const ERP_STATUS_CLASS = { '대기': 'wait', '등록중': 'run', '완료': 'done', '실패': 'fail' };
   const ERP_PR_PATTERN = /^PR\d{2}-\d{4}-\d{4}$/;
   const ERP_PR_CHECK_MESSAGE = '구매요청번호 확인 필요';
@@ -5398,7 +5762,7 @@
             <span class="erp-row-title">${erpIsUrgentView(r) ? '<span class="erp-urgent-badge">긴급</span>' : ''}${escapeHtml(r.itemName || r.itemId)}</span>
           </label>
           <div class="erp-row-sub">${escapeHtml(r.itemId)}${r.spec ? ' · ' + escapeHtml(r.spec) : ''}</div>
-          <div class="erp-row-sub">${escapeHtml(r.requestDate)} · ${escapeHtml(r.zone)} · 수량 <strong>${escapeHtml(r.qty)}</strong> · ${escapeHtml(r.requester)}</div>
+          <div class="erp-row-sub">${escapeHtml(r.requestDate)} · ${escapeHtml(r.zone)} · 수량 <strong>${escapeHtml(r.qty)}</strong> · ${escapeHtml(r.requester)}${r.collectNo ? ` · <span class="erp-chip erp-chip-fixed">${escapeHtml(r.collectNo)}</span>` : ''}</div>
           ${notes ? `<div class="erp-row-note">특이사항: ${escapeHtml(notes)}</div>` : ''}
           <div class="erp-row-type">${typeHtml} ${typeChip}${incompleteChip}${reasonText}</div>
           ${statusChip}

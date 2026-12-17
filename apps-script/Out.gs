@@ -3,7 +3,8 @@
  *
  * 상태는 출고 시트의 "출고번호" 열(비고 바로 뒤) 하나로 관리한다.
  *   빈칸 = 미등록(대상) / 등록중 = PC 처리 중 / 2026-1117-0148 = 완료 / 실패: 사유 = 실패(다시 대상)
- *   수동등록 = 자동등록 시작 전 사람이 등록(대상 아님) / 제외: 환경안전용품 = 출고 절차 없음(대상 아님)
+ *   수동등록 = 자동등록 시작 전 사람이 등록(대상 아님) / 제외: 환경안전용품 = 출고 절차 없음(대상 아님,
+ *   하이닉스는 자재코드 자체가 '환경안전용품'인 품목만. 사용설비가 환경안전용품·소모품인 품목은 정상 출고 + 무상)
  *   출고번호 확인 필요 = ERP 등록은 됐지만 번호를 못 받음(대상 아님, 사람이 번호 입력)
  *
  * API (토큰 = 스크립트 속성 ERP_BOT_TOKEN, 구매 자동등록과 같음)
@@ -22,8 +23,9 @@ const OUT_ST = {
   NEED_NUMBER: '출고번호 확인 필요',
   FAIL_PREFIX: '실패: '
 };
-// 사용자재 시트 사용설비 값(띄어쓰기 무시, 정확히 일치). 환경안전용품 제외는 공통 함수 isEnvSafetyItem_(Erp.gs).
-const OUT_FREE_EQUIPMENT = '안전용품';
+// 무상 출고: 비고(출고 특이사항)에 '무상'(띄어쓰기 무시)이 있거나, 사용자재 사용설비가 환경안전용품·소모품
+// (Code.gs isEnvCollectEquipment_: '안전용품' 또는 '소모품' 포함)인 품목. 하이닉스 4단계에서 삼성 규칙
+// (사용설비 '안전용품' 정확히 일치)을 넓혔다. 출고 제외는 자재코드가 '환경안전용품'인 품목만(isEnvSafetyCode_).
 const OUT_FREE_NOTE_WORD = '무상';
 const OUT_PAID = '유상';
 const OUT_FREE = '무상';
@@ -34,11 +36,11 @@ const OUT_COND_HEADERS = ['사이트', '유무상', '명칭템플릿', '추가�
 // 출고장소 'M14,M16'처럼 쉼표가 있어도 쪼개지 않고 ERP 부서명 그대로 한 값으로 넘긴다(buildOutGroups_ 참고).
 // 명칭 변수: {YYMMDD} = 출고일자 6자리(예 261216), {출고일자} = 8자리(예 20261216).
 // 이미 만들어진 출고조건 시트는 "자재관리 > 출고조건 교체(백업 후)" 메뉴로 이 값으로 바꾼다.
-// TODO(인터뷰): 이천 무상 출고명칭은 임시값(확인 필요).
+// 이천 무상 출고명칭은 실제 ERP 내역 기준 '자재출고(무상)'(날짜 없음, 4단계 확정).
 // TODO(인터뷰): 용인 출고조건(명칭·출고장소)은 임시값 — 용인 운영 시작 전에 확정.
 const OUT_COND_SEED_ROWS = [
   ['이천', '유상', '[SCR] 이천 하이닉스 유상 {YYMMDD}', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['이천', '무상', '[SCR] 이천 하이닉스 무상 {YYMMDD}', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['이천', '무상', '자재출고(무상)', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['청주', '유상', '[SCR]청주 하이닉스 유상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['청주', '무상', '[SCR]청주 하이닉스 무상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['용인', '유상', '[SCR] 용인 하이닉스 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
@@ -243,11 +245,13 @@ function buildOutGroups_(site, rows, ctx) {
     if (!r.code || !r.date || r.date < ctx.start || r.date > ctx.today) return;
     const eq = stripSpaces_(ctx.equipmentOf(r.code));
     const target = isOutTargetStatus_(r.out);
-    if (isEnvSafetyItem_(r.code, eq)) {
+    // 하이닉스: 자재코드 자체가 '환경안전용품'인 품목만 출고 자동등록에서 뺀다(사용설비만 환경안전용품인 품목은 실제
+    // 자재코드가 있어 정상 출고한다).
+    if (isEnvSafetyCode_(r.code)) {
       if (target) exclude.push(r.row);
       return;
     }
-    const paid = stripSpaces_(r.note).indexOf(OUT_FREE_NOTE_WORD) !== -1 || eq === OUT_FREE_EQUIPMENT ? OUT_FREE : OUT_PAID;
+    const paid = stripSpaces_(r.note).indexOf(OUT_FREE_NOTE_WORD) !== -1 || isEnvCollectEquipment_(eq) ? OUT_FREE : OUT_PAID;
     const lineKey = normalizeLine_(r.line);
     // 하이닉스 묶음 기준: 사이트 + 출고일자 + 유무상 + 비고(특이사항) + 키파운드리 여부.
     // 비고가 다르면 청구서를 나눈다(ERP 비고가 품목별인지 건별인지 확인 전이라 안전하게 분리).

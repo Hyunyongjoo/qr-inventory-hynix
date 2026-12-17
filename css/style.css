@@ -437,6 +437,7 @@ html, body {
 .po-status-stock { background: rgba(59,130,246,.15); color: var(--accent); }
 .po-status-checking { background: rgba(137,150,176,.15); color: var(--text-muted); }
 .po-status-waiting { background: rgba(251,146,60,.15); color: var(--orange); }
+.po-status-collect { background: rgba(236,72,153,.15); color: #f472b6; }
 .po-status-applied { background: rgba(59,130,246,.15); color: var(--accent); }
 .po-status-shipped { background: rgba(168,85,247,.15); color: var(--purple); }
 .po-status-partial-out { background: rgba(20,184,166,.15); color: var(--teal); }
@@ -695,6 +696,7 @@ html, body {
 .inbound-summary-item.is-active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .inbound-summary-item.summary-checking .value { color: var(--text-muted); }
 .inbound-summary-item.summary-waiting .value { color: var(--orange); }
+.inbound-summary-item.summary-collect .value { color: #f472b6; }
 .inbound-summary-item.summary-applied .value { color: var(--accent); }
 .inbound-summary-item.summary-done .value { color: var(--success); }
 .inbound-summary-item.summary-partial .value { color: var(--warn); }
@@ -1048,3 +1050,24 @@ html, body {
 .bto-tag.bto-kf { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
 .bto-tag.bto-converted { background: rgba(137, 150, 176, 0.2); color: var(--text-muted); }
 .inbound-card.inbound-card-waiting { border-left: 4px solid var(--warn); }
+
+/* ---------- 환경안전 취합 ---------- */
+.env-group { padding: 12px; }
+.env-group.is-selected { background: var(--surface-2); }
+.env-group-head { display: flex; align-items: flex-start; gap: 10px; }
+.env-group-check, .env-req-check { width: 22px; height: 22px; flex-shrink: 0; margin-top: 2px; }
+.env-group-main { flex: 1; min-width: 0; }
+.env-group-title { font-weight: 600; font-size: 15px; word-break: break-all; }
+.env-group-sub { font-size: 13px; color: var(--text-muted); margin-top: 4px; word-break: break-all; }
+.env-group-total { font-weight: 700; font-size: 18px; white-space: nowrap; }
+.env-group-toggle { margin-top: 6px; }
+.env-req-list { margin-top: 8px; border-top: 1px solid var(--border); }
+.env-req { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px dashed var(--border); flex-wrap: wrap; }
+.env-req.is-excluded { opacity: .55; }
+.env-req-main { flex: 1; min-width: 140px; font-size: 13px; word-break: break-all; }
+.env-req-qty { width: 72px; }
+.env-req-note { color: var(--warn); }
+.env-collect-footer { position: sticky; bottom: 0; background: var(--surface); padding: 10px 0; border-top: 1px solid var(--border); }
+.env-collect-summary { font-size: 13px; margin-bottom: 8px; }
+.env-collect-summary.is-warn { color: var(--danger); }
+.action-btn-env { border-color: var(--warn); color: var(--warn); }

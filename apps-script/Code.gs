@@ -79,6 +79,18 @@ const SAFETY_STOCK_ZONE = '안전재고';
 // 그 자재들은 라인/안전재고 구매 검색에서는 제외된다(isSafetySupplyMaterial_ 참고).
 const SAFETY_SUPPLY_ZONE = '안전용품';
 const SAFETY_SUPPLY_KEYWORD = '안전용품';
+// 하이닉스 4단계: 사용설비에 이 단어 중 하나가 들어간 자재(띄어쓰기 무시)는 [안전용품구매] 화면에서만 검색되고,
+// 환경안전 취합 구매 대상이며, 출고는 무상이다. '안전용품'은 '환경안전용품'도 포함한다.
+const ENV_COLLECT_EQUIPMENT_KEYWORDS = [SAFETY_SUPPLY_KEYWORD, '소모품'];
+// 환경안전 취합 구매(구매발주및입고 맨 오른쪽 열). 매일 ERP에 올리지 않고 모았다가 [환경안전 취합] 화면에서 한 번에 확정한다.
+//  - 취합상태 '취합대기': 화면 상태 '취합대기'(청구서 관리·구매 다운로드·입고 대상 아님)
+//  - 취합상태 '취합확정' + 취합번호(예: 취합-이천-261217-1): 화면 상태 구매대기 → 청구서 관리에서 취합번호 하나 = 청구서 1건
+const ENV_COLLECT_STATE_COLUMN = '취합상태';
+const ENV_COLLECT_NO_COLUMN = '취합번호';
+const ENV_COLLECT_WAITING = '취합대기';
+const ENV_COLLECT_CONFIRMED = '취합확정';
+// 출고/구매 특이사항의 무상 표시(띄어쓰기 무시). Out.gs OUT_FREE_NOTE_WORD와 같은 값.
+const FREE_NOTE_WORD = '무상';
 // 구매발주및입고 시트 '구매경로' 열: 어느 메뉴로 들어온 요청인지(안전용품 / 안전재고 / 빈칸 = 일반 라인).
 // 유형 제안·환경안전팀 지급·입고확인/다운로드의 안전용품 필터 등은 라인 열 대신 이 열로 판단한다(Erp.gs purchaseRouteOf_).
 const PURCHASE_ROUTE_COLUMN = '구매경로';
@@ -175,6 +187,10 @@ function doGet(e) {
       case 'quickItems':
         result = listQuickItems_(e.parameter.site || '', e.parameter.kind || '');
         break;
+      case 'quickItemsAll':
+        // 구매 메뉴 진입 때 [세정]/[수리] 항목을 한 번에 미리 받는다: { 세정: [...], 수리: [...] }
+        result = listQuickItemsAll_(e.parameter.site || '');
+        break;
       case 'outNoteButtons':
         result = listOutNoteButtons_(e.parameter.site || '');
         break;
@@ -238,7 +254,8 @@ function doGet(e) {
 const IDEMPOTENT_ACTIONS = [
   'stockIn', 'stockOut', 'submitPurchase', 'stockReturn', 'cancelPurchase', 'updateRequestedQty',
   'stockOutByOrder', 'updateStockUsage', 'inboundByManager', 'outboundComplete', 'editInboundQty', 'convertToStock',
-  'requestTransfer', 'approveTransfer', 'rejectTransfer', 'returnTransfer', 'erpUpdateRequests', 'erpSetPurchaseNo'
+  'requestTransfer', 'approveTransfer', 'rejectTransfer', 'returnTransfer', 'erpUpdateRequests', 'erpSetPurchaseNo',
+  'envCollectConfirm'
 ];
 // 처리 완료된 requestId의 응답을 보관하는 시간(초). CacheService 최대값(6시간).
 const IDEMPOTENCY_TTL_SEC = 21600;
@@ -392,6 +409,13 @@ function dispatchPost_(action, body) {
     case 'erpSetPurchaseNo':
       result = erpSetPurchaseNo_(body);
       break;
+    case 'envCollectList':
+      // 사번(pin)이 URL에 남지 않도록 조회지만 POST로 받는다.
+      result = envCollectList_(body);
+      break;
+    case 'envCollectConfirm':
+      result = envCollectConfirm_(body);
+      break;
     default:
       throw new Error('알 수 없는 action: ' + action);
   }
@@ -428,7 +452,8 @@ function sheet_(name) {
   if (name.slice(-8) === '_구매발주및입고') {
     // 구매유형/ERP 등록 열(Erp.gs ERP_COLUMNS)은 기존 열 뒤 맨 오른쪽에 붙는다.
     ensureColumnsOnce_(sheet, name, ['누적출고수량', '출고여부', '최종출고일', '비고', '특이사항1', '특이사항2'].concat(ERP_COLUMNS,
-      [REPLENISH_TX_COLUMN, KEY_FOUNDRY_COLUMN, CONVERT_DATE_COLUMN, CONVERT_USER_COLUMN, CONVERT_REASON_COLUMN]));
+      [REPLENISH_TX_COLUMN, KEY_FOUNDRY_COLUMN, CONVERT_DATE_COLUMN, CONVERT_USER_COLUMN, CONVERT_REASON_COLUMN,
+        ENV_COLLECT_STATE_COLUMN, ENV_COLLECT_NO_COLUMN]));
   } else if (name.slice(-3) === '_출고') {
     // 비고 = 출고 특이사항(출고 화면 입력 + 키파운드리 자동 표기). Out.gs는 비고의 '무상'으로 무상 출고를 판단한다.
     ensureColumnsOnce_(sheet, name, ['라인구매번호', '비고']);
@@ -782,6 +807,7 @@ function addItem_(body) {
     Category: body.category || '',
     CreatedAt: new Date()
   });
+  clearItemUnitCache_();
   return { itemId };
 }
 
@@ -982,8 +1008,197 @@ function isSafetyStockInboundDoneRow_(r) {
 
 // ------------------------- 구매 후 출고(출고 대기) / 예약 재고 -------------------------
 
+// 구매후출고 행: 구매경로 '구매후출고', 또는 [안전용품구매]로 들어온 환경안전 취합 행(입고되면 요청자에게 바로 출고).
+// 출고보충 등 다른 경로에서 취합으로 넘어간 행(재고 채우기)은 구매후출고가 아니다 — 입고되면 일반 재고가 된다.
 function isBuyThenOutRow_(r) {
-  return purchaseRouteOf_(r) === ROUTE_BUY_THEN_OUT;
+  const route = purchaseRouteOf_(r);
+  return route === ROUTE_BUY_THEN_OUT || (route === SAFETY_SUPPLY_ZONE && isEnvCollectRow_(r));
+}
+
+// ------------------------- 환경안전 취합 / 무상 표시 -------------------------
+
+// 환경안전 취합 대상 행(취합대기 또는 취합확정).
+function isEnvCollectRow_(r) {
+  return !!String(r[ENV_COLLECT_STATE_COLUMN] || '').trim();
+}
+
+// 아직 취합 확정 전인 행(화면 상태 '취합대기').
+function isEnvCollectWaitingRow_(r) {
+  return String(r[ENV_COLLECT_STATE_COLUMN] || '').trim() === ENV_COLLECT_WAITING;
+}
+
+// 사용설비가 환경안전용품·소모품 계열인지(쉼표로 여러 값이어도 어딘가에 포함되면 해당).
+function isEnvCollectEquipment_(equipment) {
+  const eq = normalizeForSearch_(stripSpaces_(equipment));
+  return ENV_COLLECT_EQUIPMENT_KEYWORDS.some(k => eq.indexOf(k) !== -1);
+}
+
+// 취합 유형 판정용 분류: 'safety'(사용설비에 안전용품) / 'consumable'(소모품만) / 'mixed'(둘 다) / ''(해당 없음).
+function envCollectKindOf_(equipment) {
+  const eq = normalizeForSearch_(stripSpaces_(equipment));
+  const safety = eq.indexOf(SAFETY_SUPPLY_KEYWORD) !== -1;
+  const consumable = eq.indexOf('소모품') !== -1;
+  if (safety && consumable) return 'mixed';
+  return safety ? 'safety' : consumable ? 'consumable' : '';
+}
+
+// 특이사항/비고에 '무상'이 있는지(띄어쓰기 무시).
+function hasFreeWord_(text) {
+  return stripSpaces_(normalizeForSearch_(text)).indexOf(FREE_NOTE_WORD) !== -1;
+}
+
+// 구매 행의 특이사항1/2에 '무상'이 있는지.
+function isFreeNoteRow_(r) {
+  return hasFreeWord_(String(r['특이사항1'] || '') + ' ' + String(r['특이사항2'] || ''));
+}
+
+// 사용자재 시트의 사용설비(자재코드 기준, 캐시된 목록). 없으면 ''.
+function usedEquipmentOf_(site, itemId) {
+  const code = normalizeMaterialCode_(itemId);
+  if (!code) return '';
+  const row = loadUsedMaterialRows_(site).find(r => normalizeMaterialCode_(r['자재코드']) === code);
+  return row ? String(row['사용설비'] || '').trim() : '';
+}
+
+// 스크립트만 쓰는 구매발주및입고 열(수식이 없는 값 열). Erp.gs writeErpUpdates_가 ERP 열과 함께 한 번에 쓴다.
+function scriptOwnedPoColumns_() {
+  return [REPLENISH_TX_COLUMN, KEY_FOUNDRY_COLUMN, CONVERT_DATE_COLUMN, CONVERT_USER_COLUMN, CONVERT_REASON_COLUMN,
+    ENV_COLLECT_STATE_COLUMN, ENV_COLLECT_NO_COLUMN];
+}
+
+// ------------------------- [환경안전 취합] 화면 API -------------------------
+
+// 취합대기 목록(사이트별, 자재담당자·관리자·자재관리자). 화면이 자재별로 묶어 보여 준다.
+// body: { site, pin }
+function envCollectList_(body) {
+  const site = assertSite_(String(body.site || '').trim());
+  assertManagerRole_(body.pin);
+  const ctx = proposalContext_(site);
+  const rows = readAll_(sheet_(poInSheetName_(site)))
+    .filter(r => isEnvCollectWaitingRow_(r) && computeInboundStatus_(r).status === ENV_COLLECT_WAITING)
+    .map(r => {
+      const equipment = String(ctx.equipmentOf(r) || '').trim();
+      return {
+        rowIndex: r._row,
+        itemId: String(r['자재코드'] || '').trim(),
+        itemName: r['자재명'] || '',
+        spec: r['규격'] || '',
+        bqms: fcodeOf_(r),
+        qty: Number(r['요청수량']) || 0,
+        requester: r['신청자'] || '',
+        requestDate: sheetDateStr_(r['요청일자']),
+        dueDate: sheetDateStr_(r['필요일자']),
+        note1: r['특이사항1'] || '',
+        note2: r['특이사항2'] || '',
+        route: purchaseRouteOf_(r),
+        buyThenOut: isBuyThenOutRow_(r),
+        lineOrderNo: r['라인구매번호'] || '',
+        equipment,
+        kind: envCollectKindOf_(equipment)
+      };
+    });
+  const map = ENV_COLLECT_TYPE_CODES[site] || null;
+  const types = purchaseTypesForSite_(site)
+    .filter(t => map && [map.safety, map.consumable, map.mixed].indexOf(t.code) !== -1)
+    .map(t => ({ code: t.code, name: t.name, enabled: t.enabled, incomplete: t.incomplete }));
+  return { site, rows, typeCodes: map, types };
+}
+
+// 취합번호: 취합-이천-261217-1 (사이트별 당일 순번).
+function nextEnvCollectNo_(site, rows) {
+  const prefix = '취합-' + site + '-' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMdd') + '-';
+  let max = 0;
+  rows.forEach(r => {
+    const v = String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+    if (v.indexOf(prefix) !== 0) return;
+    const n = parseInt(v.slice(prefix.length), 10);
+    if (!isNaN(n)) max = Math.max(max, n);
+  });
+  return prefix + (max + 1);
+}
+
+/**
+ * [취합 구매 확정]: 고른 취합대기 행에 같은 취합번호를 넣고 구매대기로 바꾼다(재고사용 X 유지).
+ * 구매유형은 고른 행 전체의 사용설비로 정해 확정한다(Erp.gs envCollectTypeCode_). 수량을 바꾼 행은 요청수량도 고친다.
+ * 청구서 관리에서는 취합번호 하나 = 청구서 1건으로 묶인다(Erp.gs erpBatchGroupKey_).
+ * body: { site, pin, items: [{ rowIndex, itemId, qty }] }
+ */
+function envCollectConfirm_(body) {
+  const lock = scriptLock_();
+  lock.waitLock(30000);
+  try {
+    const site = assertSite_(String(body.site || '').trim());
+    const user = assertManagerRole_(body.pin);
+    const items = Array.isArray(body.items) ? body.items : [];
+    if (!items.length) throw new Error('확정할 요청을 고르세요.');
+    const sheet = sheet_(poInSheetName_(site));
+    const heads = headers_(sheet);
+    const all = readAll_(sheet);
+    const byRow = {};
+    all.forEach(r => { byRow[r._row] = r; });
+    const ctx = proposalContext_(site);
+
+    const picked = [];
+    const seen = {};
+    items.forEach(it => {
+      const idx = Number(it.rowIndex);
+      if (seen[idx]) return;
+      seen[idx] = true;
+      const r = byRow[idx];
+      if (!r || normalizeMaterialCode_(r['자재코드']) !== normalizeMaterialCode_(it.itemId)) {
+        throw new Error('요청을 찾을 수 없습니다(시트가 바뀌었을 수 있습니다). 새로고침하세요.');
+      }
+      const label = (r['자재명'] || r['자재코드']) + ' (' + r._row + '행)';
+      if (!isEnvCollectWaitingRow_(r) || computeInboundStatus_(r).status !== ENV_COLLECT_WAITING) {
+        throw new Error('취합대기 상태가 아닙니다(이미 확정·취소됐을 수 있습니다). 새로고침하세요: ' + label);
+      }
+      const qty = it.qty == null || it.qty === '' ? Number(r['요청수량']) || 0 : Number(it.qty);
+      if (!isFinite(qty) || qty <= 0) throw new Error('수량을 확인하세요: ' + label);
+      picked.push({ r, qty, kind: envCollectKindOf_(ctx.equipmentOf(r)) });
+    });
+
+    const typeCode = envCollectTypeCode_(site, picked.map(p => p.kind));
+    const type = typeCode ? findPurchaseType_(site, typeCode) : null;
+    if (!type) {
+      throw new Error('구매유형을 정할 수 없습니다(' + site + ', 사용설비: ' +
+        picked.map(p => String(ctx.equipmentOf(p.r) || '없음')).filter((v, i, a) => a.indexOf(v) === i).join(', ') +
+        '). 사용자재 시트의 사용설비(환경안전용품/소모품)와 구매유형 시트를 확인하세요.');
+    }
+    if (!type.enabled) throw new Error('사용하지 않는 구매유형입니다: ' + type.code);
+
+    const collectNo = nextEnvCollectNo_(site, all);
+    const updates = {};
+    picked.forEach(p => {
+      updates[p.r._row] = {
+        [ENV_COLLECT_STATE_COLUMN]: ENV_COLLECT_CONFIRMED,
+        [ENV_COLLECT_NO_COLUMN]: collectNo,
+        '구매유형코드': type.code,
+        '유형상태': TYPE_STATE.CONFIRMED,
+        '제안근거': ENV_COLLECT_TYPE_REASON
+      };
+    });
+    writeErpUpdates_(sheet, heads, updates);
+    // 재고사용 X(구매대기 조건)와 바뀐 수량은 행별로 쓴다(수식 열을 통째로 덮지 않도록).
+    let qtyChanged = 0;
+    picked.forEach(p => {
+      const u = {};
+      if (String(p.r['재고사용(O,X)'] || '').trim().toUpperCase() !== 'X') u['재고사용(O,X)'] = 'X';
+      if (p.qty !== (Number(p.r['요청수량']) || 0)) {
+        u['요청수량'] = p.qty;
+        u['잔여수량'] = Math.max(0, p.qty - (Number(p.r['누적입고수량']) || 0));
+        qtyChanged++;
+      }
+      if (Object.keys(u).length) updateRow_(sheet, p.r._row, u);
+    });
+    Logger.log('환경안전 취합 확정 [' + site + '] ' + collectNo + ' ' + type.code + ' ' + picked.length + '건 (' + user.name + ')');
+    return {
+      site, collectNo, typeCode: type.code, typeName: type.name, typeIncomplete: type.incomplete,
+      count: picked.length, qtyChanged,
+      itemCount: picked.map(p => normalizeMaterialCode_(p.r['자재코드'])).filter((v, i, a) => a.indexOf(v) === i).length
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function isKeyFoundryRow_(r) {
@@ -1059,12 +1274,14 @@ function availableQtyOf_(stockMap, waitingMap, code) {
   return Math.max(0, (stockMap[k] || 0) - w);
 }
 
-// 출고 비고 합치기: 출고 화면 특이사항 + (키파운드리 건이면) KEY-FOUNDRY.
-function outboundNoteFor_(userNote, keyFoundry) {
+// 출고 비고 합치기: 출고 화면 특이사항 + (키파운드리 건이면) KEY-FOUNDRY + (구매 특이사항에 무상이 있으면) 무상.
+// 비고에 '무상'이 있으면 ERP 출고 자동등록이 무상 출고로 묶는다(Out.gs).
+function outboundNoteFor_(userNote, keyFoundry, free) {
   const parts = [];
   const n = String(userNote || '').trim();
   if (n) parts.push(n);
   if (keyFoundry && !hasKeyFoundryWord_(n)) parts.push(KEY_FOUNDRY_OUT_NOTE);
+  if (free && !hasFreeWord_(n)) parts.push(FREE_NOTE_WORD);
   return parts.join(' ');
 }
 
@@ -1390,7 +1607,7 @@ function findItemIdsByHangulAlias_(site, lowerQuery) {
   const qNoSpace = stripSpaces_(lowerQuery);
   if (!qNoSpace) return ids;
 
-  const rows = readAll_(sheet_(usedMaterialsSheetName_(site)));
+  const rows = loadUsedMaterialRows_(site);
   rows.forEach(r => {
     const itemId = String(r['자재코드'] || '').trim();
     if (!itemId) return;
@@ -1410,6 +1627,7 @@ function findItemIdsByHangulAlias_(site, lowerQuery) {
 //   2) 0 < 누적출고수량 < 요청수량 → 부분출고
 //   3) 재고사용(O,X) = 취소    → 취소 (기존 구매요청 취소 기능, 건수 집계에는 포함하지 않음)
 //   4) 재고사용(O,X) = 보류    → 구매보류 (자재담당자가 구매 진행을 보류한 상태)
+//   4-1) 취합상태 = 취합대기    → 취합대기 (환경안전 취합 구매 확정 전 — 청구서·구매 다운로드·입고 대상 아님)
 //   5) 재고사용(O,X) = O       → 재고사용
 //   6) 구매요청번호 등록됨     → 구매완료/부분입고/입고완료 (누적입고수량 vs 요청수량으로 세분화;
 //                                아직 입고 전(누적입고수량 <= 0)이면 구매완료로 표시.
@@ -1428,6 +1646,9 @@ function computeInboundStatus_(po) {
   if (isOutboundPartialRow_(po)) return { status: '부분출고', category: '부분출고' };
   if (stockUse === '취소') return { status: '취소', category: '취소' };
   if (stockUse === '보류') return { status: '구매보류', category: '구매보류' };
+  if (isEnvCollectWaitingRow_(po) && !hasRealPurchaseReqNo_(po) && stockUseUpper !== 'O') {
+    return { status: ENV_COLLECT_WAITING, category: ENV_COLLECT_WAITING };
+  }
   if (stockUseUpper === 'O') return { status: '재고사용', category: '재고사용' };
   if (hasRealPurchaseReqNo_(po)) {
     const status = cumulative <= 0 ? '구매완료' : (cumulative < requested ? '부분입고' : '입고완료');
@@ -1458,6 +1679,7 @@ function poRowToInboundView_(site, po, stockMap, pendingMap) {
     replenish: isReplenishRow_(po),
     buyThenOut: isBuyThenOutRow_(po),
     keyFoundry: isKeyFoundryRow_(po),
+    collectNo: String(po[ENV_COLLECT_NO_COLUMN] || '').trim(),
     converted: isConvertedRow_(po),
     convertInfo: isConvertedRow_(po)
       ? [sheetDateStr_(po[CONVERT_DATE_COLUMN]) || String(po[CONVERT_DATE_COLUMN]), po[CONVERT_USER_COLUMN] || '', po[CONVERT_REASON_COLUMN] || ''].filter(Boolean).join(' · ')
@@ -1609,7 +1831,8 @@ function appendAdhocReceiptRow_(site, item, qty) {
 // true로 두면 searchMaterials_가 검색어와 일치한 행마다 "어느 필드에서 매칭됐는지"를
 // Apps Script 실행 로그(보기 > 실행 기록/로그, 또는 Logger.log 출력)에 남긴다.
 // 원인 파악이 끝나면 false로 되돌려 로그를 끄면 된다.
-const SEARCH_MATERIALS_DEBUG = true;
+// 하이닉스 4단계(속도): 매칭 행마다 로그를 남기면 검색이 느려져 기본은 끈다. 원인 파악이 필요할 때만 true.
+const SEARCH_MATERIALS_DEBUG = false;
 
 // 품명 검색창(query)이 부분 문자열로 비교하는 일반 필드는 이 4개뿐이다 — 비고는
 // 검색 대상에서 제외한다. 한글검색 컬럼은
@@ -1629,8 +1852,9 @@ function stripSpaces_(s) {
 // ("안전 용품"도 같은 것으로 인식). 쉼표 등으로 여러 설비가 섞여 있어도(예: "11LINE, 안전용품")
 // 문자열 어딘가에 포함되기만 하면 안전용품으로 판정한다 — 즉 라인 구매에서는 제외되고
 // 안전용품구매에서만 보인다.
+// 하이닉스 4단계: '안전용품'뿐 아니라 '소모품'이 들어간 자재도 안전용품구매 전용이다(isEnvCollectEquipment_).
 function isSafetySupplyMaterial_(r) {
-  return normalizeForSearch_(stripSpaces_(r['사용설비'])).indexOf(SAFETY_SUPPLY_KEYWORD) !== -1;
+  return isEnvCollectEquipment_(r['사용설비']);
 }
 
 // 한글검색 컬럼(쉼표로 여러 값 구분)이 검색어 qNoSpace(이미 공백 제거+소문자 처리됨)와
@@ -1690,7 +1914,8 @@ function searchMaterials_(site, query, specQuery, scope) {
   const q = (query || '').toString().trim().toLowerCase();
   const specQ = (specQuery || '').toString().trim().toLowerCase();
   const safetySupplyOnly = scope === 'safetySupply';
-  const rows = readAll_(sheet_(usedMaterialsSheetName_(site)))
+  // 사용자재 목록은 서버 캐시(loadUsedMaterialRows_, 10분·시트 편집 시 삭제)에서 읽는다. 재고는 이 검색에 쓰지 않는다.
+  const rows = loadUsedMaterialRows_(site)
     .filter(r => isSafetySupplyMaterial_(r) === safetySupplyOnly);
   const filtered = (q || specQ)
     ? rows.filter(r => {
@@ -1716,7 +1941,7 @@ function searchMaterials_(site, query, specQuery, scope) {
   }));
 }
 
-// 출고 화면의 자재 검색 목록(하이닉스). 사용자재 시트 기준(안전용품 포함 전체)으로 searchMaterials_와 같은 규칙으로
+// 출고 화면의 자재 검색 목록(하이닉스). 사용자재 시트 기준(안전용품·소모품 포함 전체)으로 searchMaterials_와 같은 규칙으로
 // 찾고, 현재고를 함께 돌려준다. 현재고 0 이하인 자재는 화면에서 "재고 없음"으로 선택할 수 없다.
 // 세트("*** 세트명")는 묶음자재 시트의 구성 자재별 현재고와, 지금 재고로 출고할 수 있는 최대 세트 수(maxSets),
 // 부족한 구성 자재(shortage: 세트 1개 기준)를 함께 준다. 검색어가 둘 다 비면 빈 목록.
@@ -1726,7 +1951,8 @@ function searchOutMaterials_(site, query, specQuery) {
   const q = (query || '').toString().trim().toLowerCase();
   const specQ = (specQuery || '').toString().trim().toLowerCase();
   if (!q && !specQ) return [];
-  const rows = readAll_(sheet_(usedMaterialsSheetName_(site))).filter(r => {
+  // 자재 목록(사용자재·Items 단위)만 캐시에서 읽고, 재고·출고 대기는 정확해야 하므로 매번 시트에서 읽는다.
+  const rows = loadUsedMaterialRows_(site).filter(r => {
     const mainOk = !q || matchesSearchQuery_(site, r, q);
     const specOk = !specQ || String(r['규격'] || '').toLowerCase().includes(specQ);
     return mainOk && specOk;
@@ -1790,39 +2016,146 @@ function searchOutMaterials_(site, query, specQuery) {
 // [세정]/[수리] 화면의 항목 버튼 목록. 세정수리항목 시트에서 그 사이트·구분의 사용(Y) 행을 순서대로 읽고,
 // 자재코드가 그 사이트 사용자재 시트에 있는지(valid) + 품명/규격/F CODE를 붙여 돌려준다.
 // 시트가 없거나 항목이 없으면 빈 배열(화면이 "등록된 항목이 없습니다"를 보여 준다).
+// 하이닉스 4단계(속도): 두 구분을 한 번에 만들어 사이트별로 10분 캐시한다(listQuickItemsAll_).
+// 세정수리항목·사용자재 시트를 고치면 onEdit(Setup.gs)가 캐시를 지운다.
 function listQuickItems_(site, kind) {
   assertSite_(site);
   const k = String(kind || '').trim();
   if (QUICK_ITEM_KINDS.indexOf(k) === -1) throw new Error('올바르지 않은 구분입니다: ' + k);
+  return listQuickItemsAll_(site)[k] || [];
+}
+
+// { 세정: [...], 수리: [...] } — 구매 메뉴에 들어갈 때 화면이 한 번에 미리 받아 둔다.
+function listQuickItemsAll_(site) {
+  assertSite_(site);
+  const cache = CacheService.getScriptCache();
+  const key = QUICK_ITEM_CACHE_PREFIX + site;
+  const hit = cache.get(key);
+  if (hit) {
+    try { return JSON.parse(hit); } catch (e) { /* 다시 만든다 */ }
+  }
+  const out = {};
+  QUICK_ITEM_KINDS.forEach(k => { out[k] = []; });
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(QUICK_ITEM_SHEET_NAME);
-  if (!sheet) return [];
-  const items = readAll_(sheet)
+  const items = sheet ? readAll_(sheet)
     .filter(r => String(r['사이트'] || '').trim() === site &&
-      stripSpaces_(r['구분']) === k &&
+      QUICK_ITEM_KINDS.indexOf(stripSpaces_(r['구분'])) !== -1 &&
       String(r['사용'] || 'Y').trim().toUpperCase() !== 'N' &&
       String(r['자재코드'] || '').trim())
-    .sort((a, b) => ((Number(a['순서']) || 9999) - (Number(b['순서']) || 9999)) || (a._row - b._row));
-  if (!items.length) return [];
+    .sort((a, b) => ((Number(a['순서']) || 9999) - (Number(b['순서']) || 9999)) || (a._row - b._row)) : [];
+  if (items.length) {
+    const used = {};
+    loadUsedMaterialRows_(site).forEach(r => {
+      const code = normalizeMaterialCode_(r['자재코드']);
+      if (code && !used[code]) used[code] = r;
+    });
+    items.forEach(r => {
+      const itemId = String(r['자재코드']).trim();
+      const u = used[normalizeMaterialCode_(itemId)];
+      out[stripSpaces_(r['구분'])].push({
+        label: String(r['버튼명'] || '').trim() || itemId,
+        itemId: u ? String(u['자재코드']).trim() : itemId,
+        valid: !!u,
+        reason: u ? '' : '사용자재 시트에 없는 자재코드입니다 (' + usedMaterialsSheetName_(site) + ' 시트에 추가하세요)',
+        itemName: u ? (u['품명'] || '') : '',
+        spec: u ? (u['규격'] || '') : '',
+        bqms: u ? fcodeOf_(u) : '',
+        equipment: u ? (u['사용설비'] || '') : ''
+      });
+    });
+  }
+  try {
+    cache.put(key, JSON.stringify(out), MATERIAL_CACHE_SEC);
+  } catch (e) {
+    Logger.log('세정수리항목 캐시 저장 실패: ' + (e && e.message || e));
+  }
+  return out;
+}
 
-  const used = {};
-  readAll_(sheet_(usedMaterialsSheetName_(site))).forEach(r => {
-    const code = normalizeMaterialCode_(r['자재코드']);
-    if (code && !used[code]) used[code] = r;
+// ------------------------- 자재 목록 캐시 (하이닉스 4단계 속도 개선) -------------------------
+// 검색할 때마다 사용자재/Items 시트 전체를 읽지 않도록 CacheService에 10분 보관한다. 재고·구매 행은 캐시하지 않는다.
+// 값 하나 100KB 한도를 넘지 않게 JSON을 잘라(CACHE_CHUNK_CHARS) 여러 키에 나눠 넣고, 메타 키에 조각 수를 둔다.
+// 시트 편집(onEdit) · "캐시 비우기" 메뉴 · 자재 동기화 · 구매요청의 Items 자동 등록 때 지운다.
+const MATERIAL_CACHE_SEC = 600;
+const QUICK_ITEM_CACHE_PREFIX = 'quickItems:v1:';
+const USED_MATERIAL_CACHE_PREFIX = 'usedMat:v1:';
+const ITEM_UNIT_CACHE_KEY = 'itemUnits:v1';
+// 한글은 UTF-8로 3바이트라 조각당 글자 수를 넉넉히 낮춘다(30000자 × 3 = 90KB).
+const CACHE_CHUNK_CHARS = 30000;
+const CACHE_CHUNK_MAX = 200;
+// 검색·유형 제안·세정수리 항목에 쓰는 사용자재 열만 캐시한다.
+const USED_MATERIAL_CACHE_FIELDS = ['자재코드', FCODE_HEADER, LEGACY_FCODE_HEADER, '품명', '규격', '사용설비', '비고', '한글검색'];
+
+function putChunkedCache_(key, value, ttl) {
+  try {
+    const json = JSON.stringify(value);
+    const n = Math.max(1, Math.ceil(json.length / CACHE_CHUNK_CHARS));
+    if (n > CACHE_CHUNK_MAX) return false;
+    const parts = {};
+    for (let i = 0; i < n; i++) parts[key + ':' + i] = json.slice(i * CACHE_CHUNK_CHARS, (i + 1) * CACHE_CHUNK_CHARS);
+    const cache = CacheService.getScriptCache();
+    cache.putAll(parts, ttl);
+    cache.put(key, String(n), ttl);
+    return true;
+  } catch (e) {
+    Logger.log('캐시 저장 실패(' + key + '): ' + (e && e.message || e));
+    return false;
+  }
+}
+
+function getChunkedCache_(key) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const n = Number(cache.get(key));
+    if (!n) return null;
+    const keys = [];
+    for (let i = 0; i < n; i++) keys.push(key + ':' + i);
+    const got = cache.getAll(keys);
+    let json = '';
+    for (let i = 0; i < keys.length; i++) {
+      if (got[keys[i]] == null) return null;
+      json += got[keys[i]];
+    }
+    return JSON.parse(json);
+  } catch (e) {
+    return null;
+  }
+}
+
+// 사용자재 시트 행(검색용 열만, _row 포함). 캐시가 없으면 시트를 읽어 캐시에 넣는다.
+function loadUsedMaterialRows_(site) {
+  const key = USED_MATERIAL_CACHE_PREFIX + site;
+  const cached = getChunkedCache_(key);
+  if (cached) return cached;
+  const rows = readAll_(sheet_(usedMaterialsSheetName_(site))).map(r => {
+    const o = { _row: r._row };
+    USED_MATERIAL_CACHE_FIELDS.forEach(h => {
+      const v = r[h];
+      if (v === undefined || v === null || v === '') return;
+      o[h] = v instanceof Date ? sheetDateStr_(v) : v;
+    });
+    return o;
   });
-  return items.map(r => {
-    const itemId = String(r['자재코드']).trim();
-    const u = used[normalizeMaterialCode_(itemId)];
-    return {
-      label: String(r['버튼명'] || '').trim() || itemId,
-      itemId: u ? String(u['자재코드']).trim() : itemId,
-      valid: !!u,
-      reason: u ? '' : '사용자재 시트에 없는 자재코드입니다 (' + usedMaterialsSheetName_(site) + ' 시트에 추가하세요)',
-      itemName: u ? (u['품명'] || '') : '',
-      spec: u ? (u['규격'] || '') : '',
-      bqms: u ? fcodeOf_(u) : '',
-      equipment: u ? (u['사용설비'] || '') : ''
-    };
-  });
+  putChunkedCache_(key, rows, MATERIAL_CACHE_SEC);
+  return rows;
+}
+
+function clearQuickItemCache_(site) {
+  CacheService.getScriptCache().removeAll((site ? [site] : SITES).map(s => QUICK_ITEM_CACHE_PREFIX + s));
+}
+
+function clearUsedMaterialCache_(site) {
+  CacheService.getScriptCache().removeAll((site ? [site] : SITES).map(s => USED_MATERIAL_CACHE_PREFIX + s));
+}
+
+function clearItemUnitCache_() {
+  CacheService.getScriptCache().remove(ITEM_UNIT_CACHE_KEY);
+}
+
+function clearMaterialCaches_() {
+  clearQuickItemCache_();
+  clearUsedMaterialCache_();
+  clearItemUnitCache_();
 }
 
 // 출고 화면 특이사항 빠른 버튼(출고특이사항버튼 시트, 사용 Y, 순서대로). 시트가 없으면 초기값으로 만든다.
@@ -2072,6 +2405,20 @@ function submitPurchase_(body) {
         p.row[KEY_FOUNDRY_COLUMN] = 'Y';
       });
     }
+    // 하이닉스 4단계 환경안전 취합: [안전용품구매] 요청과, 출고 화면 [구매요청](구매후출고)으로 들어온 환경안전용품·소모품
+    // 자재는 매일 ERP에 올리지 않고 취합대기로 저장한다(재고사용 X, 청구서 관리 대상 아님). [환경안전 취합] 화면에서
+    // 확정하면 취합번호가 붙고 구매대기가 된다. 본사 지급 품목(자재코드 '환경안전용품', 재고사용 O)은 제외.
+    let collected = 0;
+    pending.forEach(p => {
+      if (String(p.row['재고사용(O,X)'] || '').trim().toUpperCase() === 'O') return;
+      if (isEnvSafetyValue_(p.itemId)) return;
+      const env = isSafetySupply ||
+        (finalRoute === ROUTE_BUY_THEN_OUT && !!ctx && isEnvCollectEquipment_(ctx.equipmentOf(p.row)));
+      if (!env) return;
+      p.row['재고사용(O,X)'] = 'X';
+      p.row[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
+      collected++;
+    });
 
     pending.forEach(p => {
       registerNewItemIfMissing_(p.itemId, p.itemName, p.spec);
@@ -2084,8 +2431,10 @@ function submitPurchase_(body) {
     } catch (err) {
       Logger.log('장기보관 표시 실패 [' + site + ']: ' + (err && err.message || err));
     }
-    return { count, lineOrderNo, buyThenOut: finalRoute === ROUTE_BUY_THEN_OUT, keyFoundry,
-      items: pending.map(p => ({ itemId: p.itemId, itemName: p.itemName, qty: p.row['요청수량'] })) };
+    return { count, lineOrderNo, buyThenOut: finalRoute === ROUTE_BUY_THEN_OUT, keyFoundry, collected,
+      free: hasFreeWord_(note1 + ' ' + note2),
+      items: pending.map(p => ({ itemId: p.itemId, itemName: p.itemName, qty: p.row['요청수량'],
+        collect: p.row[ENV_COLLECT_STATE_COLUMN] === ENV_COLLECT_WAITING })) };
   } finally {
     lock.releaseLock();
   }
@@ -2220,7 +2569,7 @@ function setBackgroundInChunks_(sheet, a1List, color) {
 // 일반 자재는 자재코드로, 세트("***" 품명)는 세트명으로 대조한다 — 화면을 거치지 않은 요청으로
 // 라인담당자가 안전용품이 아닌 자재를 "안전용품" 라인으로 등록하는 것을 막는다.
 function assertSafetySupplyItems_(site, items) {
-  const supplyRows = readAll_(sheet_(usedMaterialsSheetName_(site))).filter(isSafetySupplyMaterial_);
+  const supplyRows = loadUsedMaterialRows_(site).filter(isSafetySupplyMaterial_);
   const itemIds = new Set(supplyRows.map(r => String(r['자재코드'] || '').trim()).filter(Boolean));
   const setNames = new Set(supplyRows
     .filter(r => isSetItemName_(r['품명']))
@@ -2274,6 +2623,7 @@ function registerNewItemIfMissing_(itemId, itemName, spec) {
     CreatedAt: new Date(),
     '신규여부': '★신규'
   });
+  clearItemUnitCache_();
 }
 
 // 입고확인 화면에서 아직 확정되지 않은 구매 요청을 취소한다. 취소 가능 범위는 역할에 따라 다르다:
@@ -2296,13 +2646,14 @@ function cancelPurchase_(body) {
     const isManager = MANAGER_ROLES.indexOf(user.role) !== -1;
     const info = computeInboundStatus_(row);
 
+    // 취합대기(환경안전 취합 확정 전)는 아직 구매가 진행되지 않았으므로 신청자 본인도 취소할 수 있다.
     if (isManager) {
-      if (info.status !== '재고확인중' && info.status !== '구매대기' && info.status !== '재고사용') {
-        throw new Error('재고확인중, 구매필요 또는 재고사용 상태에서만 취소할 수 있습니다.');
+      if (info.status !== '재고확인중' && info.status !== '구매대기' && info.status !== '재고사용' && info.status !== ENV_COLLECT_WAITING) {
+        throw new Error('재고확인중, 취합대기, 구매필요 또는 재고사용 상태에서만 취소할 수 있습니다.');
       }
     } else if (isOwner) {
-      if (info.status !== '재고확인중') {
-        throw new Error('재고확인중 상태의 본인 신청 건만 취소할 수 있습니다.');
+      if (info.status !== '재고확인중' && info.status !== ENV_COLLECT_WAITING) {
+        throw new Error('재고확인중 또는 취합대기 상태의 본인 신청 건만 취소할 수 있습니다.');
       }
     } else {
       throw new Error('취소 권한이 없습니다. 신청자 본인 또는 자재담당자/관리자만 취소할 수 있습니다.');
@@ -2340,8 +2691,8 @@ function updateRequestedQty_(body) {
     }
 
     const info = computeInboundStatus_(row);
-    if (info.status !== '재고확인중' && info.status !== '구매대기') {
-      throw new Error('재고확인중 또는 구매대기 상태에서만 수량을 변경할 수 있습니다.');
+    if (info.status !== '재고확인중' && info.status !== '구매대기' && info.status !== ENV_COLLECT_WAITING) {
+      throw new Error('재고확인중, 취합대기 또는 구매대기 상태에서만 수량을 변경할 수 있습니다.');
     }
     // 청구서 등록(ERP 대기/등록중/완료)된 건은 수량을 잠근다(실패 건은 수정 후 재처리 가능).
     const erpStatus = String(row['ERP상태'] || '').trim();
@@ -2396,8 +2747,23 @@ function updateStockUsage_(body) {
     if (info.status === '취소') {
       throw new Error('취소된 요청은 재고사용/구매필요/구매보류를 변경할 수 없습니다.');
     }
+    // 환경안전 취합: [안전용품구매]·출고 화면 [구매요청]으로 들어온 취합 건은 [환경안전 취합] 화면에서만 처리한다.
+    // 이미 취합 확정(취합번호 있음)된 건도 취합 묶음이 어긋나지 않게 여기서 바꾸지 않는다.
+    const collectNo = String(row[ENV_COLLECT_NO_COLUMN] || '').trim();
+    if (collectNo || (isEnvCollectWaitingRow_(row) && isBuyThenOutRow_(row))) {
+      throw new Error('환경안전 취합 건입니다. [환경안전 취합] 화면에서 확정·제외·취소하세요.' + (collectNo ? ' (' + collectNo + ')' : ''));
+    }
 
     const updates = { '재고사용(O,X)': value };
+    // 하이닉스 4단계: 사용설비가 환경안전용품·소모품인 자재(출고보충 등)를 구매필요(X)로 정하면 바로 구매대기가 아니라
+    // 취합대기로 보낸다(환경안전은 모았다가 한 번에 구매). 재고사용(O)/보류로 바꾸면 취합대기를 푼다.
+    if (value === 'X') {
+      if (!isEnvSafetyValue_(row['자재코드']) && isEnvCollectEquipment_(usedEquipmentOf_(site, row['자재코드']))) {
+        updates[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
+      }
+    } else if (isEnvCollectWaitingRow_(row)) {
+      updates[ENV_COLLECT_STATE_COLUMN] = '';
+    }
     if (value === 'O') {
       updates['구매요청번호'] = '재고사용';
     } else if (String(row['구매요청번호'] || '').trim() === '재고사용') {
@@ -2576,7 +2942,8 @@ function shipPoRow_(site, row, qty, worker, userNote) {
     itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit,
     zone: row['라인'] || '', quantity: qty, worker: worker.name,
     lineOrderNo: row['라인구매번호'] || '',
-    note: outboundNoteFor_(userNote, isKeyFoundryRow_(row))
+    // 구매 행 특이사항에 '무상'이 있으면(출고 화면 [구매요청] 무상 등) 출고 비고에도 '무상'을 넣어 무상 출고로 등록한다.
+    note: outboundNoteFor_(userNote, isKeyFoundryRow_(row), isFreeNoteRow_(row))
   });
   decrementStockQuantity_(site, itemId, qty, item);
   const requested = Number(row['요청수량']) || 0;
@@ -2876,7 +3243,7 @@ function stockOut_(body) {
     let replenishError = '';
     try {
       const generalLines = lines.filter(l => l.generalQty > 0).map(l => Object.assign({}, l, { qty: l.generalQty }));
-      replenished = appendReplenishRows_(site, worker, generalLines, setName);
+      replenished = appendReplenishRows_(site, worker, generalLines, setName, note);
     } catch (err) {
       replenishError = String(err && err.message || err);
       Logger.log('출고보충 구매 행 등록 실패 [' + site + ']: ' + replenishError);
@@ -2983,8 +3350,10 @@ function recordOutboundLine_(site, item, qty, zone, worker, note) {
 //  재고사용(O,X) = 빈칸(= 화면 상태 '재고확인중', 자재담당자 판정 대기), 구매경로 = 출고보충,
 //  비고 = [출고보충](세트면 [세트: 세트명]도), 출고거래코드 = 출고 시트 거래코드(쉼표 구분).
 // 자재코드 '환경안전용품'은 본사 지급 품목이라 보충하지 않는다. 구매유형은 기존 제안 규칙으로 정한다.
+// 하이닉스 4단계: 출고 특이사항(outNote)에 '무상'이 있으면 그 특이사항 전체를 출고보충 행 특이사항1에 넣는다
+// (무상으로 출고한 만큼 무상으로 구매해 채운다 — 유형 제안 특이사항 '무상' 규칙 → I-07 / C-05).
 // 반환: 만든 행 수.
-function appendReplenishRows_(site, worker, lines, setName) {
+function appendReplenishRows_(site, worker, lines, setName, outNote) {
   const targets = lines.filter(l => !isEnvSafetyCode_(l.itemId) && l.qty > 0);
   if (!targets.length) return 0;
   const sheet = sheet_(poInSheetName_(site));
@@ -3010,7 +3379,8 @@ function appendReplenishRows_(site, worker, lines, setName) {
       '입고여부': '미입고',
       '최종입고일': '',
       '라인구매번호': lineOrderNo,
-      '비고': note
+      '비고': note,
+      '특이사항1': hasFreeWord_(outNote) ? String(outNote).trim() : ''
     }, fcodeFields_(fcode));
     row[REPLENISH_TX_COLUMN] = (l.txIds || []).join(',');
     return { l, row };
@@ -3212,8 +3582,7 @@ function reduceReplenishOnReturn_(site, itemId, qty) {
 
 // 자재코드로 해당 사이트 사용자재 시트에서 BQMS 값을 조회한다. 못 찾으면 빈 문자열.
 function lookupBqmsForItem_(site, itemId) {
-  const rows = readAll_(sheet_(usedMaterialsSheetName_(site)));
-  const row = rows.find(r => String(r['자재코드']) === String(itemId));
+  const row = loadUsedMaterialRows_(site).find(r => String(r['자재코드']) === String(itemId));
   return row ? fcodeOf_(row) : '';
 }
 
@@ -3309,9 +3678,13 @@ function listTransactions_(filter) {
 // ------------------------- 엑셀 다운로드 -------------------------
 
 // 자재코드 → 단위(Unit) 맵 (Items 시트는 사이트 공통, 구매발주및입고 시트에는 단위 컬럼이 없어 여기서 보충한다).
+// 자재코드 → 단위(Items). 자재 목록이라 10분 캐시(ITEM_UNIT_CACHE_KEY, Items 편집·자재 등록 시 삭제).
 function buildItemUnitMap_() {
+  const cached = getChunkedCache_(ITEM_UNIT_CACHE_KEY);
+  if (cached) return cached;
   const map = {};
-  readAll_(sheet_('Items')).forEach(it => { map[String(it.ItemID)] = it.Unit || ''; });
+  readAll_(sheet_('Items')).forEach(it => { if (it.Unit) map[String(it.ItemID)] = it.Unit; });
+  putChunkedCache_(ITEM_UNIT_CACHE_KEY, map, MATERIAL_CACHE_SEC);
   return map;
 }
 
@@ -3343,7 +3716,9 @@ function getPurchaseDownload_(site, startDate, endDate, zone, byZone) {
   const unitMap = buildItemUnitMap_();
 
   let rows = readAll_(sheet_(poInSheetName_(site)));
-  rows = rows.filter(r => String(r['재고사용(O,X)'] || '').trim().toUpperCase() === 'X' && !hasRealPurchaseReqNo_(r));
+  // 환경안전 취합대기 행(재고사용 X지만 아직 취합 확정 전)은 구매 대상이 아니다.
+  rows = rows.filter(r => String(r['재고사용(O,X)'] || '').trim().toUpperCase() === 'X' && !hasRealPurchaseReqNo_(r) &&
+    !isEnvCollectWaitingRow_(r));
   if (zoneQ) rows = rows.filter(r => poRowMatchesZone_(r, zoneQ));
   rows = filterByDateRange_(rows, '필요일자', startDate, endDate);
   if (byZone && !zoneQ) {
@@ -3441,7 +3816,7 @@ function getTransactionDownload_(site, startDate, endDate, zone, byZone) {
   if (zoneQ) rows = rows.filter(r => txRowMatchesZone_(r, zoneQ));
   rows = filterByDateRange_(rows, '출고일자', startDate, endDate);
 
-  // 안전용품(사용자재 사용설비 안전용품/환경안전용품/환경안전용품-공구, 또는 자재코드 '환경안전용품')은 거래명세서에서 뺀다.
+  // 자재코드 '환경안전용품'인 품목만 거래명세서에서 뺀다(isTxExcludedSafetyItem_, 하이닉스 4단계).
   // 출고 라인이 안전용품·H1~H4인데 위 기준에 안 걸린 행은 빼지 않고 자재코드만 경고 목록에 모은다.
   // 뺀 건수·경고 목록은 반환 배열의 속성(JSON에는 안 실림 → 라우트에서 withExcluded로 감쌈).
   const before = rows.length;
@@ -3468,16 +3843,11 @@ function getTransactionDownload_(site, startDate, endDate, zone, byZone) {
   return out;
 }
 
-// 거래명세서 제외 대상 사용설비(띄어쓰기·대소문자 무시). 구매 재고사용·ERP 출고 등록 기준과는 별개.
-const TX_EXCLUDE_EQUIPMENTS = ['안전용품', '환경안전용품', '환경안전용품-공구'];
-
-// 거래명세서에서 뺄 품목: 자재코드가 '환경안전용품'이거나, 사용설비가 TX_EXCLUDE_EQUIPMENTS 중 하나
-// (쉼표로 여러 값이 적혀 있으면 모두 이 목록 안의 값일 때).
+// 거래명세서에서 뺄 품목. 하이닉스 4단계: 자재코드가 '환경안전용품'인 품목(재고 관리 제외 품목)만 뺀다.
+// 사용설비가 환경안전용품·소모품인 품목은 실제 자재코드가 있고 정상 출고되므로 거래명세서에 포함한다.
+// (삼성은 사용설비 안전용품/환경안전용품/환경안전용품-공구도 뺐다. equipment 인자는 호출부 호환용으로 남겨 둔다.)
 function isTxExcludedSafetyItem_(code, equipment) {
-  if (isEnvSafetyValue_(code)) return true;
-  const allowed = TX_EXCLUDE_EQUIPMENTS.map(ruleNorm_);
-  const list = ruleList_(equipment);
-  return list.length > 0 && list.every(v => allowed.indexOf(v) !== -1);
+  return isEnvSafetyValue_(code);
 }
 
 function transactionDownloadRow_(r, snCodes) {

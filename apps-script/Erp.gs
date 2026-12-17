@@ -60,8 +60,16 @@ const RULE_KIND = {
 // 더 구체적인 단어(예: '영업무상', 우선순위 30)가 일반 단어('무상', 35)보다 먼저 검사되어야 한다.
 // "자재관리 > 특이사항 단어 규칙 정리" 메뉴가 시트를 이 목록으로 바꾼다.
 // 행 형식: [우선순위, 사이트, '특이사항 단어', 단어, 유형코드, 'Y', 설명]
-// 하이닉스: 특이사항 단어 규칙 없음(해당 없음). 키파운드리는 규칙이 아니라 구매요청 저장 시 구매후출고로 표시한다(Code.gs submitPurchase_).
-const NOTE_WORD_RULE_ROWS = [];
+// 하이닉스(4단계): 특이사항 '무상' → 이천 I-07 CS무상 / 청주 C-05 CS무상(W/I).
+//  - 우선순위 20: [세정]/[수리] 화면 요청(구매경로 규칙, 10)이 먼저다 — 세정·수리 유형은 그대로 유지.
+//  - 키파운드리는 규칙이 아니라 구매요청 저장 시 구매후출고로 표시하는 것이라(Code.gs submitPurchase_) 충돌하지 않는다
+//    (키파운드리 + 무상이면 무상 유형으로 제안: 출고도 비고 '무상'으로 무상 출고되므로 구매·출고 유무상이 같아진다).
+//  - 사용설비가 환경안전용품·소모품인 자재는 이 규칙을 적용하지 않고 환경안전 취합 유형(ENV_COLLECT_TYPE_CODES)을 따른다
+//    (proposeTypeForRow_).
+const NOTE_WORD_RULE_ROWS = [
+  [20, '이천', '특이사항 단어', '무상', 'I-07', 'Y', '특이사항 무상 → CS무상'],
+  [20, '청주', '특이사항 단어', '무상', 'C-05', 'Y', '특이사항 무상 → CS무상(W/I)']
+];
 // 초기 규칙. 열 순서는 PROPOSAL_RULE_HEADERS와 같다. 시트가 비어 있으면 setupPurchaseTypeSheet가,
 // 이미 있으면 "구매유형 조건표 교체(백업 후)" 메뉴가 이 규칙으로 바꾼다.
 //  - 구매 메뉴 [세정]/[수리] 화면(구매경로 세정/수리) → 유상 세정 / 유상 수리
@@ -466,9 +474,31 @@ function isEnvSafetyCode_(code) {
   return isEnvSafetyValue_(code);
 }
 
-// 출고·거래명세서용: 자재코드가 '환경안전용품'이거나, 사용자재 시트 사용설비가 '환경안전용품'인 품목.
-function isEnvSafetyItem_(code, equipment) {
-  return isEnvSafetyValue_(code) || isEnvSafetyValue_(equipment);
+// (하이닉스 4단계) 출고 자동등록·거래명세서 제외는 자재코드가 '환경안전용품'인 품목(isEnvSafetyCode_)만 본다.
+// 사용설비가 '환경안전용품'·'소모품'인 품목은 실제 자재코드가 있어 정상 출고·거래명세서·재고 관리 대상이다.
+
+// ------------------------- 환경안전 취합 구매 유형 -------------------------
+// 취합번호 하나 = 청구서 1건. 유형은 취합한 자재들의 사용설비로 정한다(Code.gs envCollectKindOf_):
+//  - 청주: 환경안전용품·소모품 모두 C-04
+//  - 이천: 환경안전용품만 I-05 / 소모품만 I-04 / 섞이면 I-06
+const ENV_COLLECT_TYPE_CODES = {
+  '이천': { safety: 'I-05', consumable: 'I-04', mixed: 'I-06' },
+  '청주': { safety: 'C-04', consumable: 'C-04', mixed: 'C-04' }
+};
+const ENV_COLLECT_TYPE_REASON = '환경안전 취합';
+
+// kinds = ['safety' | 'consumable', ...] (행마다 envCollectKindOf_ 결과, 'mixed'도 가능). 정할 수 없으면 ''.
+function envCollectTypeCode_(site, kinds) {
+  const map = ENV_COLLECT_TYPE_CODES[site];
+  if (!map) return '';
+  const set = {};
+  (kinds || []).forEach(k => {
+    if (k === 'mixed') { set.safety = true; set.consumable = true; } else if (k) set[k] = true;
+  });
+  if (set.safety && set.consumable) return map.mixed;
+  if (set.consumable) return map.consumable;
+  if (set.safety) return map.safety;
+  return '';
 }
 
 function isHqSafetySupplyRow_(r, ctx) {
@@ -607,9 +637,9 @@ function nameContains_(name, value) {
 function readUsedEquipmentMap_(site) {
   const byCode = {};
   const bySet = {};
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(usedMaterialsSheetName_(site));
-  if (!sheet) return { byCode, bySet };
-  readAll_(sheet).forEach(r => {
+  if (!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(usedMaterialsSheetName_(site))) return { byCode, bySet };
+  // 사용자재 목록 캐시(Code.gs loadUsedMaterialRows_, 10분·시트 편집 시 삭제)를 쓴다.
+  loadUsedMaterialRows_(site).forEach(r => {
     const eq = String(r['사용설비'] || '').trim();
     const code = normalizeMaterialCode_(r['자재코드']);
     if (code && !(code in byCode)) byCode[code] = eq;
@@ -683,6 +713,16 @@ function proposeTypeForRow_(r, ctx, trace) {
   const route = purchaseRouteOf_(r);
   const isSupply = route === SAFETY_SUPPLY_ZONE;
   let equipment = null;
+  // 하이닉스 4단계: 사용설비가 환경안전용품·소모품인 자재는 경로·특이사항(무상)과 관계없이 환경안전 취합 유형으로 제안한다.
+  // (취합 확정 때 취합 묶음 전체 기준으로 다시 정한다 — Code.gs envCollectConfirm_)
+  if (!isEnvSafetyValue_(r['자재코드'])) {
+    const envKind = envCollectKindOf_(ctx.equipmentOf(r));
+    const envCode = envKind ? envCollectTypeCode_(ctx.site, [envKind]) : '';
+    if (trace && envKind) trace.push('[환경안전] 사용설비 "' + ctx.equipmentOf(r) + '" → ' + (envCode || '(사이트 유형 없음)'));
+    if (envCode && ctx.typeOk(envCode)) {
+      return { code: envCode, state: TYPE_STATE.PROPOSED, reason: '사용설비:' + String(ctx.equipmentOf(r) || '').trim() };
+    }
+  }
   for (let i = 0; i < ctx.rules.length; i++) {
     const rule = ctx.rules[i];
     let code = rule.code;
@@ -1164,7 +1204,11 @@ function testSubSiteSafetySupply_() {
 // 하이닉스: 특이사항 단어 규칙 없음(해당 없음) — 테스트 케이스도 없음.
 function testNoteWordRules_() {
   const cases = [
-    ['이천', 'WIRE 교체', '기본값']
+    ['이천', 'WIRE 교체', '기본값'],
+    ['이천', '무상 교체', 'I-07'],
+    ['이천', 'CS 무상', 'I-07'],
+    ['청주', '무 상', 'C-05'],
+    ['청주', '긴급', '기본값']
   ];
   const ctxs = {};
   const out = cases.map(c => {
@@ -1205,11 +1249,14 @@ function isMissingSplitLine_(type, r) {
 
 // pending 배치 묶음 키: 같은 버튼 클릭(처리자 = 이름 + 처리 시각) + 같은 유형코드, 긴급은 일반과 따로(U/G).
 // 라인분리=Y 유형은 라인 값(세부사이트 적용 사이트의 안전용품은 세부사이트)별로 더 나눈다.
+// 환경안전 취합 행은 취합번호별로 따로 묶는다(취합번호 하나 = 청구서 1건).
 function erpBatchGroupKey_(site, r) {
   const code = String(r['구매유형코드'] || '');
   const type = findPurchaseType_(site, code);
   const lineKey = type && type.lineSplit ? '|' + String(r['라인'] || '').trim() : '';
-  return (isErpUrgentRow_(r) ? 'U' : 'G') + '|' + String(r['처리자'] || '') + '|' + code + lineKey;
+  const collectNo = String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+  return (isErpUrgentRow_(r) ? 'U' : 'G') + '|' + String(r['처리자'] || '') + '|' + code + lineKey +
+    (collectNo ? '|C:' + collectNo : '');
 }
 
 function parseErpVars_(v) {
@@ -1236,7 +1283,7 @@ function fmtDateTime_(v) {
 }
 
 // 여러 행의 ERP 열 값을 한 번의 getValues/setValues로 쓴다. updates = { 행번호: { 열이름: 값 } }.
-// 범위 안에 ERP 열이 아닌 열이 끼어 있으면(수식 보호) 행별 쓰기로 대신한다.
+// 범위 안에 ERP 열·스크립트 전용 열(Code.gs scriptOwnedPoColumns_)이 아닌 열이 끼어 있으면(수식 보호) 행별 쓰기로 대신한다.
 function writeErpUpdates_(sheet, heads, updates) {
   const rowIdxs = Object.keys(updates).map(Number).filter(n => n >= 2);
   if (!rowIdxs.length) return;
@@ -1251,7 +1298,8 @@ function writeErpUpdates_(sheet, heads, updates) {
   const minC = Math.min.apply(null, colIdxs);
   const maxC = Math.max.apply(null, colIdxs);
   const spanHeads = heads.slice(minC, maxC + 1);
-  if (spanHeads.some(h => ERP_COLUMNS.indexOf(h) === -1)) {
+  const safe = ERP_COLUMNS.concat(scriptOwnedPoColumns_());
+  if (spanHeads.some(h => safe.indexOf(h) === -1)) {
     rowIdxs.forEach(ri => updateRow_(sheet, ri, updates[ri]));
     return;
   }
@@ -1431,7 +1479,8 @@ function erpRowToView_(r, defaultType, ctx) {
     // 완료됐는데 구매요청번호가 비어 있는 행(화면에서 노란색 + 직접 입력).
     needsPurchaseReqNo: erpStatusOf_(r) === ERP_STATUS.DONE && !String(r[PURCHASE_REQ_NO_COLUMN] || '').trim(),
     batchId: r['배치ID'] || '',
-    handler: r['처리자'] || ''
+    handler: r['처리자'] || '',
+    collectNo: String(r[ENV_COLLECT_NO_COLUMN] || '').trim()
   };
 }
 
@@ -1592,6 +1641,24 @@ function erpUpdateRequests_(body) {
       Object.keys(u).forEach(k => { r[k] = u[k]; });
       touched.push(r);
     });
+    // 환경안전 취합 건은 취합번호 하나가 청구서 1건이므로, 같은 취합번호의 미등록 행을 모두 함께 골라야 등록한다
+    // (일부만 등록하면 한 취합이 청구서 여러 건으로 갈라진다).
+    if (mode !== 'save') {
+      const chosen = {};
+      touched.forEach(r => { chosen[r._row] = true; });
+      const partial = [];
+      touched.forEach(r => {
+        const no = String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+        if (!no || partial.indexOf(no) !== -1) return;
+        const missing = Object.keys(byRow).map(k => byRow[k]).filter(o =>
+          String(o[ENV_COLLECT_NO_COLUMN] || '').trim() === no && !chosen[o._row] && !isCancelledRow_(o) &&
+          isErpCandidateRow_(o) && ERP_LOCKED_STATUSES.indexOf(erpStatusOf_(o)) === -1);
+        if (missing.length) partial.push(no + '(빠진 ' + missing.length + '건)');
+      });
+      if (partial.length) {
+        throw new Error('환경안전 취합 건은 같은 취합번호의 요청을 모두 골라서 등록하세요: ' + partial.join(', '));
+      }
+    }
     if (noLine.length) {
       throw new Error('라인 값이 없는 행이 있어 등록할 수 없습니다(라인분리 유형은 라인별로 청구서를 나눕니다). ' +
         '시트의 라인 열을 채우거나(세부사이트 적용 사이트의 안전용품: 요청자 세부사이트) 유형을 바꾸세요: ' + noLine.join(', '));
