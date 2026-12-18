@@ -1071,3 +1071,5 @@ html, body {
 .env-collect-summary { font-size: 13px; margin-bottom: 8px; }
 .env-collect-summary.is-warn { color: var(--danger); }
 .action-btn-env { border-color: var(--warn); color: var(--warn); }
+/* 하이닉스 5단계: 출고 검색 목록의 "아직 출고 안 한 요청" 표시 */
+.out-request-hint { color: #fcd34d; font-weight: 600; }

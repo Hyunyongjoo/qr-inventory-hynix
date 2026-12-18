@@ -1,6 +1,6 @@
 // 같은 도메인의 삼성용 앱(qr-inventory-shell-*) 캐시와 구분되는 이름. 이 앱 캐시만 지운다.
 const CACHE_PREFIX = 'qr-hynix-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v5';
+const CACHE_NAME = CACHE_PREFIX + 'v6';
 const SHELL_FILES = [
   './index.html',
   './manifest.json',

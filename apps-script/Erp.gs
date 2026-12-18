@@ -520,7 +520,7 @@ function hqSafetySupplyRowValues_() {
 }
 
 // 이미 들어와 있는 미등록(ERP상태 빈값/실패) 대상 행을 재고사용으로 바꾼다. 재고확인중/구매대기 행만 바꾸고
-// (취소·보류·재고사용·구매완료 이후 행과 대기/등록중/완료 행은 그대로), 바꾼 행 수를 돌려준다. 호출부에서 락을 잡는다.
+// (취소·재고사용·구매완료 이후 행과 대기/등록중/완료 행은 그대로), 바꾼 행 수를 돌려준다. 호출부에서 락을 잡는다.
 function applyHqSafetySupplyRows_(site, ctx) {
   const sheet = sheet_(poInSheetName_(site));
   const heads = headers_(sheet);
@@ -599,16 +599,18 @@ function routeFromValue_(v) {
   if (!z) return '';
   if (z === ruleNorm_(SAFETY_STOCK_ZONE)) return SAFETY_STOCK_ZONE;
   if (z === ruleNorm_(SAFETY_SUPPLY_ZONE)) return SAFETY_SUPPLY_ZONE;
-  // 하이닉스 추가 경로(Code.gs): 출고보충(출고 시 자동 등록) / 세정 / 수리(구매 메뉴 버튼)
-  if (z === ruleNorm_(ROUTE_REPLENISH)) return ROUTE_REPLENISH;
+  // 하이닉스 추가 경로(Code.gs): 직접출고(요청 없는 출고 시 자동 등록, 5단계 전 값 '출고보충'도 같은 값) /
+  // 재고보충([구매필요] 추가 구매 수량) / 세정 / 수리(구매 메뉴 버튼)
+  if (z === ruleNorm_(ROUTE_REPLENISH) || z === ruleNorm_(LEGACY_ROUTE_REPLENISH)) return ROUTE_REPLENISH;
+  if (z === ruleNorm_(ROUTE_STOCK_REFILL)) return ROUTE_STOCK_REFILL;
   if (z === ruleNorm_(ROUTE_CLEANING)) return ROUTE_CLEANING;
   if (z === ruleNorm_(ROUTE_REPAIR)) return ROUTE_REPAIR;
-  // 구매 후 출고(출고 화면 [구매요청]·키파운드리): Code.gs ROUTE_BUY_THEN_OUT
+  // 구매 후 출고(3단계, 5단계에서 기능은 없앰 — 기존 행 표시용): Code.gs ROUTE_BUY_THEN_OUT
   if (z === ruleNorm_(ROUTE_BUY_THEN_OUT)) return ROUTE_BUY_THEN_OUT;
   return '';
 }
 
-// 출고 시 자동으로 만든 출고보충 구매 행인지(구매경로 = 출고보충).
+// 요청 없이 출고 화면에서 출고할 때 자동으로 만든 직접출고 구매 행인지(구매경로 = 직접출고 또는 예전 값 출고보충).
 function isReplenishRow_(r) {
   return purchaseRouteOf_(r) === ROUTE_REPLENISH;
 }

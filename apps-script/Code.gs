@@ -26,12 +26,23 @@ const ZONES = {
   '용인': []
 };
 // 구매발주및입고 '구매경로' 열 값(안전재고/안전용품 외 하이닉스에서 추가한 값).
-//  - 출고보충: 출고(QR/검색) 확정 시 출고 수량만큼 자동으로 만든 구매 행(자재담당자 O/X 판정 대기)
+//  - 직접출고: 요청 없이 출고 화면(QR/검색)에서 출고할 때 출고 수량만큼 자동으로 만든 구매 행(자재담당자 O/X 판정 대기).
+//    5단계 전에는 '출고보충'으로 저장했다 — 읽을 때 같은 값으로 본다(Erp.gs routeFromValue_, LEGACY_ROUTE_REPLENISH).
+//  - 재고보충: [구매필요] 판정 때 '추가 구매 수량'으로 만든 재고용 구매 행(요청자 출고 대상 아님, 입고되면 재고로만)
 //  - 세정/수리: 구매 메뉴의 [세정]/[수리] 화면에서 담은 구매 행(유형제안규칙 '구매경로'로 유상 세정/수리 제안)
-const ROUTE_REPLENISH = '출고보충';
+const ROUTE_REPLENISH = '직접출고';
+const LEGACY_ROUTE_REPLENISH = '출고보충';
+const ROUTE_STOCK_REFILL = '재고보충';
 const ROUTE_CLEANING = '세정';
 const ROUTE_REPAIR = '수리';
-// 출고보충 행에 원래 출고 건(출고 시트 거래코드, 여러 줄이면 쉼표)을 남기는 열. 시트 맨 오른쪽에 자동 추가된다.
+// 하이닉스 5단계(요청 기반 흐름): [출고+보충] 판정 행 표시. 재고사용(O,X) = X(구매 진행)와 함께 이 열에 Y를 넣는다.
+// 이 행은 요청자에게 재고로 먼저 출고하고(요청수량까지), 같은 수량을 구매해 입고되면 재고로만 귀속한다.
+const REFILL_COLUMN = '보충';
+// 출고 시트 '출고구분' 열: 요청출고(구매 행에 연결된 출고) / 직접출고(요청 없이 출고 화면에서 출고).
+const OUT_KIND_COLUMN = '출고구분';
+const OUT_KIND_REQUEST = '요청출고';
+const OUT_KIND_DIRECT = '직접출고';
+// 직접출고 구매 행에 원래 출고 건(출고 시트 거래코드, 여러 줄이면 쉼표)을 남기는 열. 시트 맨 오른쪽에 자동 추가된다.
 const REPLENISH_TX_COLUMN = '출고거래코드';
 // 하이닉스는 BQMS 대신 'F CODE'라는 명칭을 쓴다(열 위치·역할은 같음). renameBqmsToFCode()로 기존 시트 헤더를
 // 바꾸기 전에도 동작하도록, 읽을 때는 'F CODE'가 없으면 'BQMS'를 읽고(fcodeOf_), 쓸 때는 두 이름에 같은 값을 넣는다
@@ -43,12 +54,9 @@ const QUICK_ITEM_SHEET_NAME = '세정수리항목';
 const QUICK_ITEM_HEADERS = ['사이트', '구분', '버튼명', '자재코드', '순서', '사용'];
 const QUICK_ITEM_KINDS = [ROUTE_CLEANING, ROUTE_REPAIR];
 
-// 구매 후 출고(출고 대기): 지금 바로 쓸 자재를 사는 건. 입고되면 일반 재고로 쓰지 않고 그 요청자에게 곧바로 출고한다.
-//  - 출고 화면에서 재고가 없을 때 [구매요청] / [신규 자재 구매요청], 또는 특이사항에 키파운드리가 있는 구매요청이 만든다.
-//  - 재고사용(O,X) = X로 바로 등록(판정 불필요). 입고됐지만 아직 출고되지 않은 수량(대기 수량)은 예약 재고라
-//    일반 출고에 쓸 수 없다(가용 재고 = 현재고 - 출고 대기 수량).
-//  - 이 행에 연결된 출고(입고확인 [출고], 입고 후 "바로 출고", 출고 화면 확인 창)는 출고보충 구매를 만들지 않는다.
-//  - [재고 전환](자재담당자·관리자): 더 내보낼 일이 없어진 건의 대기 수량을 일반 재고로 돌린다(전환 일시·처리자·사유 기록).
+// 구매 후 출고(3단계): 하이닉스 5단계에서 없앴다(출고 대기·예약 재고·재고 전환·입고 후 바로 출고).
+// 기존 '구매후출고' 행은 일반 [구매필요] 행과 같게 취급한다(입고 후 입고확인 [출고]로 요청자에게 출고).
+// 값과 재고전환 열은 기존 데이터를 읽기 위해 남겨 둔다(재고 전환된 행은 요청출고 대상이 아니다).
 const ROUTE_BUY_THEN_OUT = '구매후출고';
 const KEY_FOUNDRY_COLUMN = '키파운드리';
 const CONVERT_DATE_COLUMN = '재고전환일시';
@@ -56,7 +64,8 @@ const CONVERT_USER_COLUMN = '재고전환자';
 const CONVERT_REASON_COLUMN = '재고전환사유';
 // 키파운드리 출고는 출고 시트 비고에 이 값을 넣고, ERP 출고 자동등록에서 별도 청구서 + 명칭 끝 '(KEY-FOUNDRY)'.
 const KEY_FOUNDRY_OUT_NOTE = 'KEY-FOUNDRY';
-// 신규 자재(자재코드 모름) 구매요청에 붙이는 임시 자재코드 접두어. 실제 코드로 바꾸기 전에는 청구서 등록을 막는다.
+// 신규 자재(자재코드 모름) 구매요청에 붙였던 임시 자재코드 접두어(3단계, 5단계에서 요청 기능은 없앰).
+// 이미 들어와 있는 행은 실제 코드로 바꾸기 전에는 청구서 등록을 막는다(Erp.gs).
 const TEMP_ITEM_CODE_PREFIX = 'NEW-';
 // 출고 화면 특이사항 아래 빠른 버튼(라인 등). 열: 사이트 | 버튼명 | 순서 | 사용(Y/N)
 const OUT_NOTE_BUTTON_SHEET_NAME = '출고특이사항버튼';
@@ -104,7 +113,7 @@ const SUB_SITE_SAFETY_SITES = [];
 // 입고확인 화면의 재고사용/구매필요/입고/출고완료 버튼을 사용할 수 있는 Role (Users 시트 Role 컬럼 값).
 // 자재관리자는 자재담당자 권한 전부 + 청구서 관리(Erp.gs, Users 시트 '사이트' 열로 담당 사이트 지정)를 쓴다.
 const MANAGER_ROLES = ['자재담당자', '관리자', '자재관리자'];
-// 구매요청번호가 등록되어(구매완료 계열) 이후로 넘어간 상태에서는 재고사용/구매필요/구매보류
+// 구매요청번호가 등록되어(구매완료 계열) 이후로 넘어간 상태에서는 판정 버튼(출고+보충/출고만/구매필요)
 // 3개 버튼을 모두 잠근다 — 입고확인 화면 버튼 활성화 조건과 동일한 목록(js/app.js의
 // STOCK_USAGE_LOCKED_STATUSES와 대응).
 const STOCK_USAGE_LOCKED_STATUSES = ['구매완료', '부분입고', '입고완료', '부분출고', '출고완료'];
@@ -253,7 +262,7 @@ function doGet(e) {
 // 재전송, 같은 항목 재시도 등)을 걸러내 같은 요청이 두 번 반영되지 않게 한다(runIdempotent_ 참고).
 const IDEMPOTENT_ACTIONS = [
   'stockIn', 'stockOut', 'submitPurchase', 'stockReturn', 'cancelPurchase', 'updateRequestedQty',
-  'stockOutByOrder', 'updateStockUsage', 'inboundByManager', 'outboundComplete', 'editInboundQty', 'convertToStock',
+  'stockOutByOrder', 'updateStockUsage', 'inboundByManager', 'outboundComplete', 'editInboundQty',
   'requestTransfer', 'approveTransfer', 'rejectTransfer', 'returnTransfer', 'erpUpdateRequests', 'erpSetPurchaseNo',
   'envCollectConfirm'
 ];
@@ -381,9 +390,6 @@ function dispatchPost_(action, body) {
     case 'editInboundQty':
       result = editInboundQty_(body);
       break;
-    case 'convertToStock':
-      result = convertToStock_(body);
-      break;
     case 'requestTransfer':
       result = requestTransfer_(body);
       break;
@@ -453,10 +459,11 @@ function sheet_(name) {
     // 구매유형/ERP 등록 열(Erp.gs ERP_COLUMNS)은 기존 열 뒤 맨 오른쪽에 붙는다.
     ensureColumnsOnce_(sheet, name, ['누적출고수량', '출고여부', '최종출고일', '비고', '특이사항1', '특이사항2'].concat(ERP_COLUMNS,
       [REPLENISH_TX_COLUMN, KEY_FOUNDRY_COLUMN, CONVERT_DATE_COLUMN, CONVERT_USER_COLUMN, CONVERT_REASON_COLUMN,
-        ENV_COLLECT_STATE_COLUMN, ENV_COLLECT_NO_COLUMN]));
+        ENV_COLLECT_STATE_COLUMN, ENV_COLLECT_NO_COLUMN, REFILL_COLUMN]));
   } else if (name.slice(-3) === '_출고') {
     // 비고 = 출고 특이사항(출고 화면 입력 + 키파운드리 자동 표기). Out.gs는 비고의 '무상'으로 무상 출고를 판단한다.
-    ensureColumnsOnce_(sheet, name, ['라인구매번호', '비고']);
+    // 출고구분(5단계) = 요청출고 / 직접출고. 기존 행은 빈칸.
+    ensureColumnsOnce_(sheet, name, ['라인구매번호', '비고', OUT_KIND_COLUMN]);
   } else if (name.slice(-5) === '_사용자재') {
     // 거래명세서 다운로드: 'S/N 관리' 값이 Y인 자재코드는 수량만큼 1개씩 줄을 나눠 쓴다(맨 끝 열, 기존 행은 빈칸).
     ensureColumnsOnce_(sheet, name, [SN_MANAGED_HEADER]);
@@ -523,11 +530,13 @@ function purchaseZoneFor_(site, route, worker, requestedZone) {
 
 // 구매발주및입고 행이 화면의 라인 필터(입고확인·구매 다운로드)에 맞는지. 안전용품/안전재고 필터는 구매경로 열로 본다
 // (세부사이트 적용 사이트의 안전용품 행은 라인 열이 세부사이트 코드 또는 빈칸이므로).
-// 하이닉스 입고확인 화면의 '구분' 필터(출고보충/세정/수리/안전용품)도 구매경로 열로 본다.
+// 하이닉스 입고확인 화면의 '구분' 필터(직접출고/재고보충/세정/수리/안전용품)도 구매경로 열로 본다.
 function poRowMatchesZone_(r, zoneQ) {
-  if ([SAFETY_SUPPLY_ZONE, SAFETY_STOCK_ZONE, ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR, ROUTE_BUY_THEN_OUT].indexOf(zoneQ) !== -1) {
+  if ([SAFETY_SUPPLY_ZONE, SAFETY_STOCK_ZONE, ROUTE_CLEANING, ROUTE_REPAIR, ROUTE_BUY_THEN_OUT, ROUTE_STOCK_REFILL].indexOf(zoneQ) !== -1) {
     return purchaseRouteOf_(r) === zoneQ;
   }
+  // 직접출고 필터: 예전 값 '출고보충'도 같은 구분(purchaseRouteOf_가 직접출고로 돌려준다).
+  if (zoneQ === ROUTE_REPLENISH || zoneQ === LEGACY_ROUTE_REPLENISH) return purchaseRouteOf_(r) === ROUTE_REPLENISH;
   return String(r['라인'] || '').trim() === zoneQ;
 }
 
@@ -794,6 +803,8 @@ function getItemDetail_(itemId) {
 }
 
 function addItem_(body) {
+  // 하이닉스 5단계: 자재 신규 등록은 자재담당자·관리자만(라인담당자는 자재 탭 보기 전용).
+  assertManagerRole_(body.pin);
   const sheet = sheet_('Items');
   const itemId = (body.itemId && String(body.itemId).trim()) || nextSequentialId_(sheet, 'ItemID', 'IT');
   const existing = readAll_(sheet).find(it => String(it.ItemID) === String(itemId));
@@ -995,7 +1006,7 @@ function hasRealPurchaseReqNo_(r) {
 }
 
 // 구매경로가 "안전재고"인 행(안전재고구매로 등록된 구매요청, 구매경로 열이 비었으면 라인 열 '안전재고'). 입고확인 화면에서
-// 재고사용/구매필요/구매보류/출고 버튼은 막고, 입고/수량변경/취소만 허용한다.
+// 판정/출고 버튼은 막고, 입고/수량변경/취소만 허용한다.
 function isSafetyStockRow_(r) {
   return purchaseRouteOf_(r) === SAFETY_STOCK_ZONE;
 }
@@ -1006,13 +1017,71 @@ function isSafetyStockInboundDoneRow_(r) {
   return isSafetyStockRow_(r) && computeInboundStatus_(r).status === '입고완료';
 }
 
-// ------------------------- 구매 후 출고(출고 대기) / 예약 재고 -------------------------
+// ------------------------- 요청 행 구분 (하이닉스 5단계) -------------------------
 
-// 구매후출고 행: 구매경로 '구매후출고', 또는 [안전용품구매]로 들어온 환경안전 취합 행(입고되면 요청자에게 바로 출고).
-// 출고보충 등 다른 경로에서 취합으로 넘어간 행(재고 채우기)은 구매후출고가 아니다 — 입고되면 일반 재고가 된다.
-function isBuyThenOutRow_(r) {
-  const route = purchaseRouteOf_(r);
-  return route === ROUTE_BUY_THEN_OUT || (route === SAFETY_SUPPLY_ZONE && isEnvCollectRow_(r));
+// [출고+보충]으로 판정한 요청 행(보충 = Y). 재고사용(O,X)은 X(구매 진행)로 저장된다.
+function isRefillRow_(r) {
+  return String(r[REFILL_COLUMN] || '').trim().toUpperCase() === 'Y';
+}
+
+// [구매필요] 판정 때 '추가 구매 수량'으로 만든 재고용 구매 행(구매경로 재고보충).
+function isStockRefillRow_(r) {
+  return purchaseRouteOf_(r) === ROUTE_STOCK_REFILL;
+}
+
+// 입고되면 재고로만 잡히고 요청자에게 출고하지 않는 구매 행: 직접출고(예전 출고보충) 행, 재고보충 행.
+// 입고확인 [출고] 버튼·요청출고 대상이 아니다.
+function isStockOnlyPurchaseRow_(r) {
+  return isReplenishRow_(r) || isStockRefillRow_(r);
+}
+
+// 요청자에게 아직 내보내지 않은 요청 수량(출고 화면 "OOO님 요청 건으로 출고할까요?" 대상).
+//  - 입고 요청(판정 전)·출고 가능(O)·출고+보충: 요청수량 - 누적출고수량
+//  - 구매필요(X): 입고된 수량 - 누적출고수량(입고됐지만 미출고분)
+// 직접출고·재고보충·안전재고·취소·재고 전환 행, 환경안전 취합대기(입고 전) 행은 0.
+function openRequestQtyOf_(r) {
+  if (isCancelledRow_(r) || isStockOnlyPurchaseRow_(r) || isSafetyStockRow_(r) || isConvertedRow_(r)) return 0;
+  if (isEnvSafetyCode_(r['자재코드'])) return 0;
+  const requested = Number(r['요청수량']) || 0;
+  const shipped = Number(r['누적출고수량']) || 0;
+  if (shipped >= requested) return 0;
+  const stockUse = String(r['재고사용(O,X)'] || '').trim().toUpperCase();
+  if (stockUse === 'O' || isRefillRow_(r)) return requested - shipped;
+  if (stockUse !== 'X' && !hasRealPurchaseReqNo_(r)) {
+    // 판정 전(입고 요청). 예전 '보류' 값도 판정 전으로 본다.
+    return computeInboundStatus_(r).status === '재고확인중' ? requested - shipped : 0;
+  }
+  const received = Math.min(Number(r['누적입고수량']) || 0, requested);
+  return Math.max(0, received - shipped);
+}
+
+// 자재코드 → 아직 출고하지 않은 요청 행 목록(요청일자 오래된 순). 출고 화면 검색·QR 조회가 함께 보낸다.
+function buildOpenRequestMap_(poRows) {
+  const map = {};
+  poRows.forEach(r => {
+    const qty = openRequestQtyOf_(r);
+    if (qty <= 0) return;
+    const code = String(r['자재코드'] || '').trim();
+    if (!code) return;
+    (map[code] = map[code] || []).push({
+      rowIndex: r._row,
+      requester: r['신청자'] || '',
+      qty,
+      requestDate: sheetDateStr_(r['요청일자']),
+      lineOrderNo: r['라인구매번호'] || '',
+      judged: computeInboundStatus_(r).status !== '재고확인중',
+      keyFoundry: isKeyFoundryRow_(r)
+    });
+  });
+  Object.keys(map).forEach(k => {
+    map[k].sort((a, b) => (a.requestDate || '9999') < (b.requestDate || '9999') ? -1
+      : (a.requestDate || '9999') > (b.requestDate || '9999') ? 1 : a.rowIndex - b.rowIndex);
+  });
+  return map;
+}
+
+function loadOpenRequestMap_(site) {
+  return buildOpenRequestMap_(readAll_(sheet_(poInSheetName_(site))));
 }
 
 // ------------------------- 환경안전 취합 / 무상 표시 -------------------------
@@ -1091,7 +1160,8 @@ function envCollectList_(body) {
         note1: r['특이사항1'] || '',
         note2: r['특이사항2'] || '',
         route: purchaseRouteOf_(r),
-        buyThenOut: isBuyThenOutRow_(r),
+        // 입고되면 요청자에게 [출고]할 건인지(아니면 재고 채우기: 직접출고·재고보충·출고+보충 행).
+        forRequester: !isStockOnlyPurchaseRow_(r) && !isRefillRow_(r),
         lineOrderNo: r['라인구매번호'] || '',
         equipment,
         kind: envCollectKindOf_(equipment)
@@ -1219,61 +1289,6 @@ function isTempItemCode_(code) {
   return String(code || '').trim().toUpperCase().indexOf(TEMP_ITEM_CODE_PREFIX) === 0;
 }
 
-// 이 행의 출고 대기 수량(예약 재고): 구매후출고 건 중 재고 전환·취소되지 않은 행의 (입고된 수량 - 출고된 수량).
-// 부분입고도 입고된 만큼은 예약한다(그 요청자에게 나갈 자재이므로).
-function waitingQtyOf_(r) {
-  if (!isBuyThenOutRow_(r) || isConvertedRow_(r) || isCancelledRow_(r)) return 0;
-  const requested = Number(r['요청수량']) || 0;
-  const received = Math.min(Number(r['누적입고수량']) || 0, requested);
-  return Math.max(0, received - (Number(r['누적출고수량']) || 0));
-}
-
-// 출고 대기 경과일(최종입고일 기준, 오늘 0일). 입고일이 없으면 null.
-function waitingDaysOf_(r) {
-  const d = toDateOnly_(r['최종입고일']);
-  if (!d) return null;
-  const today = toDateOnly_(new Date());
-  return Math.max(0, Math.round((today.getTime() - d.getTime()) / 86400000));
-}
-
-// 자재코드 → { qty: 대기 수량 합계, rows: [{ rowIndex, requester, qty, keyFoundry, inboundDate, days }] (오래 기다린 순) }.
-function buildWaitingMap_(poRows) {
-  const map = {};
-  poRows.forEach(r => {
-    const w = waitingQtyOf_(r);
-    if (w <= 0) return;
-    const code = String(r['자재코드'] || '').trim();
-    if (!code) return;
-    if (!map[code]) map[code] = { qty: 0, rows: [] };
-    map[code].qty += w;
-    map[code].rows.push({
-      rowIndex: r._row,
-      requester: r['신청자'] || '',
-      qty: w,
-      keyFoundry: isKeyFoundryRow_(r),
-      inboundDate: sheetDateStr_(r['최종입고일']),
-      days: waitingDaysOf_(r),
-      lineOrderNo: r['라인구매번호'] || ''
-    });
-  });
-  Object.keys(map).forEach(k => {
-    map[k].rows.sort((a, b) => (a.inboundDate || '9999') < (b.inboundDate || '9999') ? -1
-      : (a.inboundDate || '9999') > (b.inboundDate || '9999') ? 1 : a.rowIndex - b.rowIndex);
-  });
-  return map;
-}
-
-function loadWaitingMap_(site) {
-  return buildWaitingMap_(readAll_(sheet_(poInSheetName_(site))));
-}
-
-// 일반 출고에 쓸 수 있는 재고(현재고 - 출고 대기 수량, 0 미만이면 0).
-function availableQtyOf_(stockMap, waitingMap, code) {
-  const k = String(code || '').trim();
-  const w = waitingMap[k] ? waitingMap[k].qty : 0;
-  return Math.max(0, (stockMap[k] || 0) - w);
-}
-
 // 출고 비고 합치기: 출고 화면 특이사항 + (키파운드리 건이면) KEY-FOUNDRY + (구매 특이사항에 무상이 있으면) 무상.
 // 비고에 '무상'이 있으면 ERP 출고 자동등록이 무상 출고로 묶는다(Out.gs).
 function outboundNoteFor_(userNote, keyFoundry, free) {
@@ -1306,13 +1321,14 @@ function isOutboundPartialRow_(r) {
 // 안전재고 건은 이 화면에서 출고하지 않으므로 호출부에서 먼저 막는다.
 function outboundLimitQty_(r) {
   const requested = Number(r['요청수량']) || 0;
-  if (isStockCoveredRow_(r)) return requested;
+  // [출고+보충] 행도 재고로 먼저 주므로 요청수량까지(입고분은 재고로 귀속).
+  if (isStockCoveredRow_(r) || isRefillRow_(r)) return requested;
   return Math.max(0, Math.min(Number(r['누적입고수량']) || 0, requested));
 }
 
 // 상한 설명 문구(오류 메시지/점검 시트 공용).
 function outboundLimitBasis_(r) {
-  return isStockCoveredRow_(r) ? '재고사용: 요청수량 기준' : '누적입고수량 기준';
+  return isStockCoveredRow_(r) || isRefillRow_(r) ? '출고 가능: 요청수량 기준' : '누적입고수량 기준';
 }
 
 // 출고 수량 입력값 검증: 빈 값/숫자가 아닌 값/0 이하를 막는다.
@@ -1456,12 +1472,10 @@ function scanLookupForStockOut_(site, code) {
   const stockRow = stockRows.find(s => String(s['자재코드']) === String(item.ItemID));
   const stockExempt = isEnvSafetyCode_(item.ItemID);
   const quantity = (!stockExempt && stockRow) ? Number(stockRow['현재고']) || 0 : 0;
-  // 출고 대기(예약) 수량과 가용 재고. 대기 건이 있으면 앱이 "구매 후 출고 건으로 출고할까요?"를 묻는다.
-  const waiting = stockExempt ? null : (loadWaitingMap_(site)[String(item.ItemID).trim()] || null);
-  const waitingQty = waiting ? waiting.qty : 0;
+  // 아직 출고하지 않은 요청 행. 있으면 앱이 출고할 때 "OOO님 요청(N개) 건으로 출고할까요?"를 묻는다(5단계).
+  const requestRows = stockExempt ? [] : (loadOpenRequestMap_(site)[String(item.ItemID).trim()] || []);
 
-  return { item: stripRow_(item), quantity, stockExempt, waitingQty, available: Math.max(0, quantity - waitingQty),
-    waitingRows: waiting ? waiting.rows : [] };
+  return { item: stripRow_(item), quantity, stockExempt, requestRows };
 }
 
 // 날짜만 비교할 수 있게 시/분/초를 제거한 Date를 반환한다. 값이 비어있거나 날짜로
@@ -1488,7 +1502,7 @@ function toDateOnly_(value) {
 //    대소문자 구분 없음.
 //  - 모두 없음: 필터 없이 전체 데이터
 // 위 조건으로 필터링한 결과를 요청일자 최신순으로 정렬해 상위 INBOUND_CHECK_MAX_ROWS건만
-// 한 번에 반환한다. 상태(재고확인중/구매대기/구매완료/부분입고/입고완료/재고사용/구매보류/
+// 한 번에 반환한다. 상태(재고확인중/구매대기/구매완료/부분입고/입고완료/재고사용/
 // 부분출고/출고완료)별로 따로 배분하거나 상태마다 별도 건수를 보장하지 않는다 — 상태별 건수
 // 표시와 상태 클릭 필터링은 이 결과를 그대로 받은 화면(js/app.js)에서 추가 조회 없이 계산한다.
 // 재고사용(O,X)이 '취소'인 행과, 라인="안전재고"이면서 입고완료 상태가 된 행은 시트 데이터는
@@ -1529,12 +1543,7 @@ function checkInbound_(site, name, startDate, endDate, zone, materialQuery) {
   }
 
   // 요청일자 최신순으로 정렬한 뒤 상위 INBOUND_CHECK_MAX_ROWS건만 남긴다(상태별 강제 배분 없음).
-  // 하이닉스: 출고 대기(구매후출고, 입고됐지만 미출고) 행은 맨 위에, 오래 기다린 것부터.
   rows = rows.slice().sort((a, b) => {
-    const wa = waitingQtyOf_(a) > 0;
-    const wb = waitingQtyOf_(b) > 0;
-    if (wa !== wb) return wa ? -1 : 1;
-    if (wa && wb) return (waitingDaysOf_(b) || 0) - (waitingDaysOf_(a) || 0);
     const da = a['요청일자'] ? new Date(a['요청일자']).getTime() : 0;
     const db = b['요청일자'] ? new Date(b['요청일자']).getTime() : 0;
     return db - da;
@@ -1550,7 +1559,6 @@ function checkInbound_(site, name, startDate, endDate, zone, materialQuery) {
     purchaseReqNo: r.purchaseReqNo,
     zone: r.zone,
     route: r.route,
-    waitingQty: r.waitingQty,
     requester: r.requester,
     itemId: r.itemId,
     itemName: r.itemName,
@@ -1626,36 +1634,65 @@ function findItemIdsByHangulAlias_(site, lowerQuery) {
 //   1) 누적출고수량 >= 요청수량  → 출고완료 (한 번이라도 출고가 시작되면 재고사용/입고 상태보다 우선)
 //   2) 0 < 누적출고수량 < 요청수량 → 부분출고
 //   3) 재고사용(O,X) = 취소    → 취소 (기존 구매요청 취소 기능, 건수 집계에는 포함하지 않음)
-//   4) 재고사용(O,X) = 보류    → 구매보류 (자재담당자가 구매 진행을 보류한 상태)
-//   4-1) 취합상태 = 취합대기    → 취합대기 (환경안전 취합 구매 확정 전 — 청구서·구매 다운로드·입고 대상 아님)
-//   5) 재고사용(O,X) = O       → 재고사용
+//   4) 취합상태 = 취합대기      → 취합대기 (환경안전 취합 구매 확정 전 — 청구서·구매 다운로드·입고 대상 아님)
+//   5) 재고사용(O,X) = O       → 재고사용 (화면 표시 '출고 가능')
 //   6) 구매요청번호 등록됨     → 구매완료/부분입고/입고완료 (누적입고수량 vs 요청수량으로 세분화;
 //                                아직 입고 전(누적입고수량 <= 0)이면 구매완료로 표시.
 //                                "재고사용"/"취소" 표시값은 번호로 보지 않음 — hasRealPurchaseReqNo_)
 //   7) 재고사용(O,X) = X       → 구매대기 (자재담당자가 "구매필요"를 눌렀지만 아직 구매요청번호 미등록)
-//   8) 그 외(공란)             → 재고확인중
-// category는 상단 건수 필터가 사용하는 그룹 키로, status와 항상 같은 값이다(건마다 정확히 하나의
-// 상태/집계 칸에만 속한다).
+//   8) 그 외(공란)             → 재고확인중 (화면 표시 '입고 요청')
+// 하이닉스 5단계:
+//  - 구매보류는 없앴다. 예전 '보류' 값은 공란(재고확인중 = 입고 요청)으로 본다.
+//  - [출고+보충] 행(보충 = Y)은 출고와 구매가 따로 진행된다(computeRefillStatus_). status는 구매 단계
+//    (구매대기/취합대기/구매완료/부분입고/입고완료 — 청구서·입고·잠금 판단은 지금처럼 status로 한다),
+//    outStatus는 출고 단계(재고사용 = 출고 가능 / 부분출고 / 출고완료)다.
+//  - 직접출고·재고보충 행을 재고사용(O = 구매 안 함)으로 판정하면 category는 '보충안함'(화면 '보충 안 함').
+// category는 상단 건수 필터가 사용하는 그룹 키다(건마다 정확히 하나의 집계 칸에만 속한다).
+// 상태 이름('재고확인중', '재고사용')은 내부 값이고, 화면 표시 이름은 js/app.js INBOUND_STATUS_LABELS가 바꾼다.
 function computeInboundStatus_(po) {
   const stockUse = String(po['재고사용(O,X)'] || '').trim();
   const stockUseUpper = stockUse.toUpperCase();
   const requested = Number(po['요청수량']) || 0;
   const cumulative = Number(po['누적입고수량']) || 0;
 
+  if (isRefillRow_(po) && stockUse !== '취소') return computeRefillStatus_(po);
   if (isOutboundDoneRow_(po)) return { status: '출고완료', category: '출고완료' };
   if (isOutboundPartialRow_(po)) return { status: '부분출고', category: '부분출고' };
   if (stockUse === '취소') return { status: '취소', category: '취소' };
-  if (stockUse === '보류') return { status: '구매보류', category: '구매보류' };
   if (isEnvCollectWaitingRow_(po) && !hasRealPurchaseReqNo_(po) && stockUseUpper !== 'O') {
     return { status: ENV_COLLECT_WAITING, category: ENV_COLLECT_WAITING };
   }
-  if (stockUseUpper === 'O') return { status: '재고사용', category: '재고사용' };
+  if (stockUseUpper === 'O') {
+    return { status: '재고사용', category: isStockOnlyPurchaseRow_(po) ? '보충안함' : '재고사용' };
+  }
   if (hasRealPurchaseReqNo_(po)) {
     const status = cumulative <= 0 ? '구매완료' : (cumulative < requested ? '부분입고' : '입고완료');
     return { status, category: status };
   }
   if (stockUseUpper === 'X') return { status: '구매대기', category: '구매대기' };
   return { status: '재고확인중', category: '재고확인중' };
+}
+
+// [출고+보충] 행 상태. 구매 단계(status)와 출고 단계(outStatus)를 함께 돌려준다.
+// category(상단 집계): 아직 요청자에게 다 내보내지 않았으면 출고 단계(재고사용 = 출고 가능 / 부분출고) —
+// 요청자에게 주는 일이 먼저라서. 다 내보냈으면 구매 단계, 구매까지 입고완료면 출고완료(끝난 건).
+function computeRefillStatus_(po) {
+  const requested = Number(po['요청수량']) || 0;
+  const cumulative = Number(po['누적입고수량']) || 0;
+  const shipped = Number(po['누적출고수량']) || 0;
+  let status;
+  if (hasRealPurchaseReqNo_(po)) {
+    status = cumulative <= 0 ? '구매완료' : (cumulative < requested ? '부분입고' : '입고완료');
+  } else if (isEnvCollectWaitingRow_(po)) {
+    status = ENV_COLLECT_WAITING;
+  } else {
+    status = '구매대기';
+  }
+  const outStatus = requested > 0 && shipped >= requested ? '출고완료' : (shipped > 0 ? '부분출고' : '재고사용');
+  let category;
+  if (outStatus !== '출고완료') category = outStatus;
+  else category = status === '입고완료' ? '출고완료' : status;
+  return { status, category, outStatus, refill: true };
 }
 
 // stockMap/pendingMap을 넘기면(여러 행을 한 번에 변환하는 checkInbound_) 그 맵에서 값을 찾고,
@@ -1674,18 +1711,23 @@ function poRowToInboundView_(site, po, stockMap, pendingMap) {
     requestDate: po['요청일자'] || '',
     requester: po['신청자'] || '',
     zone: po['라인'] || '',
-    // 구매경로(출고보충/세정/수리/안전용품/안전재고, 빈값 = 일반). 하이닉스 화면은 라인 대신 이 값을 '구분'으로 보여 준다.
+    // 구매경로(직접출고/재고보충/세정/수리/안전용품/안전재고, 빈값 = 일반). 하이닉스 화면은 라인 대신 이 값을 '구분'으로 보여 준다.
     route: purchaseRouteOf_(po),
-    replenish: isReplenishRow_(po),
-    buyThenOut: isBuyThenOutRow_(po),
+    // replenish: 직접출고(예전 출고보충) 또는 재고보충 행 — 입고되면 재고로만, [출고] 대상 아님. stockRefill: 재고보충 행.
+    replenish: isStockOnlyPurchaseRow_(po),
+    stockRefill: isStockRefillRow_(po),
+    // [출고+보충] 판정 행. outStatus = 출고 단계(재고사용 = 출고 가능 / 부분출고 / 출고완료).
+    refill: !!info.refill,
+    outStatus: info.outStatus || '',
     keyFoundry: isKeyFoundryRow_(po),
     collectNo: String(po[ENV_COLLECT_NO_COLUMN] || '').trim(),
+    // [안전용품구매]로 들어온 환경안전 취합 건: 판정은 [환경안전 취합] 화면에서 한다.
+    envSupplyRequest: purchaseRouteOf_(po) === SAFETY_SUPPLY_ZONE && isEnvCollectRow_(po),
+    erpStatus: erpStatusOf_(po),
     converted: isConvertedRow_(po),
     convertInfo: isConvertedRow_(po)
       ? [sheetDateStr_(po[CONVERT_DATE_COLUMN]) || String(po[CONVERT_DATE_COLUMN]), po[CONVERT_USER_COLUMN] || '', po[CONVERT_REASON_COLUMN] || ''].filter(Boolean).join(' · ')
       : '',
-    waitingQty: waitingQtyOf_(po),
-    waitingDays: waitingQtyOf_(po) > 0 ? waitingDaysOf_(po) : null,
     outTxIds: po[REPLENISH_TX_COLUMN] || '',
     itemId: itemId,
     itemName: po['자재명'] || '',
@@ -1718,7 +1760,7 @@ function poRowToInboundView_(site, po, stockMap, pendingMap) {
 
 // 입고대기 합산 대상 여부: 구매요청번호가 등록되어(=실제로 구매가 진행되어) 구매완료로
 // 넘어간 건 중에서도 아직 입고가 끝나지 않은(구매완료/부분입고) 건만 대상으로 한다.
-// 재고확인중/구매대기(구매요청번호 미등록)·재고사용·구매보류·취소·출고완료 건은 제외된다 —
+// 재고확인중/구매대기(구매요청번호 미등록)·재고사용·취소·출고완료 건은 제외된다 —
 // computeInboundStatus_()가 화면에 보여주는 status와 정확히 같은 정의를 그대로 사용한다.
 function isPendingInboundRow_(r) {
   if (isEnvSafetyCode_(r['자재코드'])) return false; // 재고 관리 제외 품목은 입고 대상이 아니다
@@ -1951,7 +1993,7 @@ function searchOutMaterials_(site, query, specQuery) {
   const q = (query || '').toString().trim().toLowerCase();
   const specQ = (specQuery || '').toString().trim().toLowerCase();
   if (!q && !specQ) return [];
-  // 자재 목록(사용자재·Items 단위)만 캐시에서 읽고, 재고·출고 대기는 정확해야 하므로 매번 시트에서 읽는다.
+  // 자재 목록(사용자재·Items 단위)만 캐시에서 읽고, 재고·요청 행은 정확해야 하므로 매번 시트에서 읽는다.
   const rows = loadUsedMaterialRows_(site).filter(r => {
     const mainOk = !q || matchesSearchQuery_(site, r, q);
     const specOk = !specQ || String(r['규격'] || '').toLowerCase().includes(specQ);
@@ -1959,13 +2001,13 @@ function searchOutMaterials_(site, query, specQuery) {
   }).slice(0, OUT_SEARCH_MAX_ROWS);
   if (!rows.length) return [];
 
+  // 하이닉스 5단계: 예약 재고(출고 대기)는 없앴다 — 현재고만 보여 준다. 아직 출고하지 않은 요청 행(requestRows)을 함께 줘서
+  // 앱이 출고할 때 "OOO님 요청(N개) 건으로 출고할까요?"를 묻게 한다(세트는 묻지 않는다).
   const stockMap = buildStockMap_(site);
-  const waitingMap = loadWaitingMap_(site);
+  const requestMap = loadOpenRequestMap_(site);
   const unitMap = buildItemUnitMap_();
   let bundleMap = null;
   const stockOf = code => stockMap[String(code || '').trim()] || 0;
-  const waitOf = code => (waitingMap[String(code || '').trim()] || { qty: 0 }).qty;
-  const availOf = code => availableQtyOf_(stockMap, waitingMap, code);
 
   return rows.map(r => {
     const base = {
@@ -1985,15 +2027,13 @@ function searchOutMaterials_(site, query, specQuery) {
           const code = String(c['자재코드']).trim();
           const exempt = isEnvSafetyCode_(code);
           return { itemId: code, itemName: c['품명'] || '', spec: c['규격'] || '', perSet: Number(c['수량']),
-            stock: exempt ? null : stockOf(code), waiting: exempt ? 0 : waitOf(code),
-            available: exempt ? null : availOf(code), stockExempt: exempt,
-            waitingRows: exempt ? [] : ((waitingMap[code] || {}).rows || []) };
+            stock: exempt ? null : stockOf(code), stockExempt: exempt };
         });
-        // 세트 출고 가능 수는 구성 자재의 가용 재고(현재고 - 출고 대기) 기준.
-        const limits = base.components.filter(c => !c.stockExempt).map(c => Math.floor(c.available / c.perSet));
+        // 세트 출고 가능 수는 구성 자재의 현재고 기준.
+        const limits = base.components.filter(c => !c.stockExempt).map(c => Math.floor(c.stock / c.perSet));
         base.maxSets = limits.length ? Math.max(0, Math.min.apply(null, limits)) : Infinity;
-        base.shortage = base.components.filter(c => !c.stockExempt && c.available < c.perSet)
-          .map(c => c.itemName + '(' + c.itemId + ') 가용 ' + c.available + (c.waiting ? ' (대기 ' + c.waiting + ')' : '') + ' / 세트당 ' + c.perSet);
+        base.shortage = base.components.filter(c => !c.stockExempt && c.stock < c.perSet)
+          .map(c => c.itemName + '(' + c.itemId + ') 현재고 ' + c.stock + ' / 세트당 ' + c.perSet);
       } catch (err) {
         base.components = [];
         base.maxSets = 0;
@@ -2005,9 +2045,7 @@ function searchOutMaterials_(site, query, specQuery) {
     }
     base.stockExempt = isEnvSafetyCode_(base.itemId);
     base.stock = base.stockExempt ? null : stockOf(base.itemId);
-    base.waiting = base.stockExempt ? 0 : waitOf(base.itemId);
-    base.available = base.stockExempt ? null : availOf(base.itemId);
-    base.waitingRows = base.stockExempt ? [] : ((waitingMap[base.itemId] || {}).rows || []);
+    base.requestRows = base.stockExempt ? [] : (requestMap[base.itemId] || []);
     base.unit = unitMap[base.itemId] || '';
     return base;
   });
@@ -2181,20 +2219,6 @@ function ensureOutNoteButtonSheet_() {
   return sheet;
 }
 
-// 신규 자재(자재코드 모름) 구매요청용 임시 자재코드: NEW-YYMMDD-NNN (Items 시트 기준 당일 순번).
-function generateTempItemCode_() {
-  const prefix = TEMP_ITEM_CODE_PREFIX + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMdd') + '-';
-  let max = 0;
-  readAll_(sheet_('Items')).forEach(it => {
-    const v = String(it.ItemID || '').trim().toUpperCase();
-    if (v.indexOf(prefix) === 0) {
-      const n = parseInt(v.slice(prefix.length), 10);
-      if (!isNaN(n)) max = Math.max(max, n);
-    }
-  });
-  return prefix + ('000' + (max + 1)).slice(-3);
-}
-
 // 구매 화면 사진보기용: 지정된 Drive 폴더에서 "자재코드.jpg" → "자재코드.jpeg" → "자재코드.png"
 // 순서로 파일을 찾아, 썸네일 URL(thumbnail?id=...&sz=w400)을 반환한다. 파일이 없으면 null(오류 아님).
 // DriveApp.getFolderById()/getFilesByName() 호출 자체가 실패하면(권한 문제, 잘못된 폴더 ID 등)
@@ -2247,11 +2271,14 @@ function submitPurchase_(body) {
     // 하이닉스 [세정]/[수리] 화면: 구매경로 열에 세정/수리를 남겨 유형제안규칙('구매경로')이 유상 세정/수리를 제안하게 한다.
     const kind = String(body.purchaseKind || '').trim();
     const quickKind = !isSafetyStock && !isSafetySupply && QUICK_ITEM_KINDS.indexOf(kind) !== -1 ? kind : '';
-    // 출고 화면 [구매요청]/[신규 자재 구매요청]: 구매후출고(재고사용 X로 바로 등록).
-    const isBuyThenOut = !isSafetyStock && !isSafetySupply && kind === ROUTE_BUY_THEN_OUT;
-    if (isSafetyStock) assertManagerRole_(body.pin);
+    // 하이닉스 5단계: 출고 화면 [구매요청]/[신규 자재 구매요청](구매후출고)은 없앴다. 예전 앱·오프라인 대기 요청이 오면 거부한다.
+    if (!isSafetyStock && !isSafetySupply && kind === ROUTE_BUY_THEN_OUT) {
+      throw new Error('출고 화면의 구매요청(구매 후 출고)은 없어졌습니다. 구매 메뉴의 [일반 구매]로 입고 요청하세요.');
+    }
+    // 안전재고·세정·수리 구매는 자재담당자·관리자만(라인담당자는 일반 구매(입고 요청)·안전용품구매만).
+    if (isSafetyStock || quickKind) assertManagerRole_(body.pin);
     const worker = handleLogin_(body.pin);
-    const route = isSafetyStock ? SAFETY_STOCK_ZONE : isSafetySupply ? SAFETY_SUPPLY_ZONE : isBuyThenOut ? ROUTE_BUY_THEN_OUT : quickKind;
+    const route = isSafetyStock ? SAFETY_STOCK_ZONE : isSafetySupply ? SAFETY_SUPPLY_ZONE : quickKind;
     const zone = purchaseZoneFor_(site, route, worker, body.zone);
     const items = Array.isArray(body.items) ? body.items : [];
     if (!items.length) throw new Error('담긴 자재가 없습니다.');
@@ -2261,16 +2288,15 @@ function submitPurchase_(body) {
     const note1 = String(body.note1 || '').trim();
     const note2 = String(body.note2 || '').trim();
     const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
-    // 키파운드리(고객사 요청으로 구매 후 출고): 특이사항에 키파운드리/KEY-FOUNDRY가 있으면 구매후출고로 등록하고
-    // 키파운드리 열에 Y를 남긴다. 안전용품/안전재고 구매에는 적용하지 않는다. 구매유형 제안은 원래 경로로 먼저 계산한다.
+    // 키파운드리: 특이사항에 키파운드리/KEY-FOUNDRY가 있으면 키파운드리 열에 Y를 남긴다(안전용품/안전재고 구매 제외).
+    // 5단계: 구매후출고 자동 지정은 뺐다 — 다른 요청처럼 입고확인에서 판정한다. 그 행을 [출고]하면 출고 비고 KEY-FOUNDRY,
+    // ERP 출고 청구서 분리, 출고명칭 (KEY-FOUNDRY)는 그대로다(shipPoRow_ / Out.gs).
     const keyFoundry = !isSafetyStock && !isSafetySupply && (hasKeyFoundryWord_(note1) || hasKeyFoundryWord_(note2));
-    const finalRoute = keyFoundry ? ROUTE_BUY_THEN_OUT : route;
-    const stockUsageDefault = (isSafetyStock || finalRoute === ROUTE_BUY_THEN_OUT) ? 'X' : '';
+    const stockUsageDefault = isSafetyStock ? 'X' : '';
 
     const stockRows = readAll_(sheet_(stockSheetName_(site)));
     const stockMap = {};
     stockRows.forEach(s => { stockMap[String(s['자재코드'])] = Number(s['현재고']) || 0; });
-    const waitingMap = isBuyThenOut ? loadWaitingMap_(site) : {};
 
     const sheet = sheet_(poInSheetName_(site));
     const lineOrderNo = generateLineOrderNo_(site);
@@ -2292,13 +2318,7 @@ function submitPurchase_(body) {
 
         components.forEach(comp => {
           const compItemId = String(comp['자재코드']).trim();
-          let compQty = qty * Number(comp['수량']);
-          // 출고 화면 [구매요청](구매후출고) 세트: 지금 출고하려는 세트 수량 기준으로 가용 재고가 모자란 만큼만 산다.
-          if (isBuyThenOut) {
-            if (isEnvSafetyCode_(compItemId)) return;
-            compQty = Math.max(0, compQty - availableQtyOf_(stockMap, waitingMap, compItemId));
-            if (compQty <= 0) return;
-          }
+          const compQty = qty * Number(comp['수량']);
           pending.push({
             itemId: compItemId, itemName: comp['품명'] || '', spec: comp['규격'] || '',
             row: {
@@ -2328,14 +2348,9 @@ function submitPurchase_(body) {
         return;
       }
 
-      // 신규 자재(자재코드 모름, 출고 화면 [신규 자재 구매요청]): 임시 자재코드(NEW-…)로 Items에 ★신규 등록하고 구매요청한다.
-      let newItemMemo = '';
-      if (it.newItem === true) {
-        if (!isBuyThenOut) throw new Error('신규 자재 구매요청은 출고 화면에서만 할 수 있습니다.');
-        if (!String(itemName).trim() || !String(it.spec || '').trim()) throw new Error('신규 자재는 품명과 규격을 입력하세요.');
-        it.itemId = generateTempItemCode_();
-        newItemMemo = '[신규자재: 실제 자재코드 확인 필요]' + (String(it.memo || '').trim() ? ' ' + String(it.memo).trim() : '');
-      }
+      // 신규 자재 구매요청(출고 화면, 임시 자재코드 NEW-…)은 5단계에서 없앴다.
+      if (it.newItem === true) throw new Error('신규 자재 구매요청(출고 화면)은 없어졌습니다. 자재를 사용자재 시트에 등록한 뒤 구매 메뉴에서 요청하세요.');
+      const newItemMemo = '';
 
       const itemId = String(it.itemId || '').trim();
       if (!itemId) return;
@@ -2368,11 +2383,7 @@ function submitPurchase_(body) {
     });
 
     const count = pending.length;
-    if (!count) {
-      throw new Error(isBuyThenOut
-        ? '구매할 자재가 없습니다 (세트는 가용 재고가 모자란 구성 자재만 구매합니다).'
-        : '등록할 수 있는 자재가 없습니다 (자재코드/수량을 확인하세요).');
-    }
+    if (!count) throw new Error('등록할 수 있는 자재가 없습니다 (자재코드/수량을 확인하세요).');
 
     // 구매유형 제안값(Erp.gs proposeTypeForRow_): 유형제안규칙 시트의 규칙을 행마다 적용한다. 요청자 화면에는
     // 보이지 않는 열이고, 조건표/규칙이 없거나 읽기에 실패해도 구매요청 저장은 그대로 진행한다.
@@ -2398,23 +2409,16 @@ function submitPurchase_(body) {
         if (isSafetySupply) Object.assign(p.row, { '구매유형코드': '', '유형상태': TYPE_STATE.NEEDS_CHECK, '제안근거': '제안 오류' });
       }
     });
-    // 키파운드리: 제안은 원래 경로(일반/세정/수리)로 계산한 뒤 구매후출고로 바꾼다.
-    if (keyFoundry) {
-      pending.forEach(p => {
-        p.row['구매경로'] = ROUTE_BUY_THEN_OUT;
-        p.row[KEY_FOUNDRY_COLUMN] = 'Y';
-      });
-    }
-    // 하이닉스 4단계 환경안전 취합: [안전용품구매] 요청과, 출고 화면 [구매요청](구매후출고)으로 들어온 환경안전용품·소모품
-    // 자재는 매일 ERP에 올리지 않고 취합대기로 저장한다(재고사용 X, 청구서 관리 대상 아님). [환경안전 취합] 화면에서
-    // 확정하면 취합번호가 붙고 구매대기가 된다. 본사 지급 품목(자재코드 '환경안전용품', 재고사용 O)은 제외.
+    if (keyFoundry) pending.forEach(p => { p.row[KEY_FOUNDRY_COLUMN] = 'Y'; });
+    // 하이닉스 4단계 환경안전 취합: [안전용품구매] 요청은 매일 ERP에 올리지 않고 취합대기로 저장한다(재고사용 X,
+    // 청구서 관리 대상 아님). [환경안전 취합] 화면에서 확정하면 취합번호가 붙고 구매대기가 된다. 입고되면 다른 구매필요
+    // 행처럼 입고확인 [출고]로 요청자에게 출고한다(5단계: 입고 후 "바로 출고" 창은 없앴다).
+    // 본사 지급 품목(자재코드 '환경안전용품', 재고사용 O)은 제외.
     let collected = 0;
     pending.forEach(p => {
       if (String(p.row['재고사용(O,X)'] || '').trim().toUpperCase() === 'O') return;
       if (isEnvSafetyValue_(p.itemId)) return;
-      const env = isSafetySupply ||
-        (finalRoute === ROUTE_BUY_THEN_OUT && !!ctx && isEnvCollectEquipment_(ctx.equipmentOf(p.row)));
-      if (!env) return;
+      if (!isSafetySupply) return;
       p.row['재고사용(O,X)'] = 'X';
       p.row[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
       collected++;
@@ -2431,7 +2435,7 @@ function submitPurchase_(body) {
     } catch (err) {
       Logger.log('장기보관 표시 실패 [' + site + ']: ' + (err && err.message || err));
     }
-    return { count, lineOrderNo, buyThenOut: finalRoute === ROUTE_BUY_THEN_OUT, keyFoundry, collected,
+    return { count, lineOrderNo, keyFoundry, collected,
       free: hasFreeWord_(note1 + ' ' + note2),
       items: pending.map(p => ({ itemId: p.itemId, itemName: p.itemName, qty: p.row['요청수량'],
         collect: p.row[ENV_COLLECT_STATE_COLUMN] === ENV_COLLECT_WAITING })) };
@@ -2645,15 +2649,17 @@ function cancelPurchase_(body) {
     const isOwner = String(row['신청자'] || '').trim() === String(user.name || '').trim();
     const isManager = MANAGER_ROLES.indexOf(user.role) !== -1;
     const info = computeInboundStatus_(row);
+    // [출고+보충] 행은 출고가 시작돼도 status가 구매 단계(구매대기)로 남는다 — 이미 요청자에게 내보낸 건은 취소하지 않는다.
+    if ((Number(row['누적출고수량']) || 0) > 0) throw new Error('이미 출고된 요청은 취소할 수 없습니다.');
 
     // 취합대기(환경안전 취합 확정 전)는 아직 구매가 진행되지 않았으므로 신청자 본인도 취소할 수 있다.
     if (isManager) {
       if (info.status !== '재고확인중' && info.status !== '구매대기' && info.status !== '재고사용' && info.status !== ENV_COLLECT_WAITING) {
-        throw new Error('재고확인중, 취합대기, 구매필요 또는 재고사용 상태에서만 취소할 수 있습니다.');
+        throw new Error('입고 요청, 취합대기, 구매대기 또는 출고 가능 상태에서만 취소할 수 있습니다.');
       }
     } else if (isOwner) {
       if (info.status !== '재고확인중' && info.status !== ENV_COLLECT_WAITING) {
-        throw new Error('재고확인중 또는 취합대기 상태의 본인 신청 건만 취소할 수 있습니다.');
+        throw new Error('입고 요청 또는 취합대기 상태의 본인 신청 건만 취소할 수 있습니다.');
       }
     } else {
       throw new Error('취소 권한이 없습니다. 신청자 본인 또는 자재담당자/관리자만 취소할 수 있습니다.');
@@ -2692,8 +2698,9 @@ function updateRequestedQty_(body) {
 
     const info = computeInboundStatus_(row);
     if (info.status !== '재고확인중' && info.status !== '구매대기' && info.status !== ENV_COLLECT_WAITING) {
-      throw new Error('재고확인중, 취합대기 또는 구매대기 상태에서만 수량을 변경할 수 있습니다.');
+      throw new Error('입고 요청, 취합대기 또는 구매대기 상태에서만 수량을 변경할 수 있습니다.');
     }
+    if ((Number(row['누적출고수량']) || 0) > 0) throw new Error('이미 출고가 시작된 요청은 수량을 변경할 수 없습니다.');
     // 청구서 등록(ERP 대기/등록중/완료)된 건은 수량을 잠근다(실패 건은 수정 후 재처리 가능).
     const erpStatus = String(row['ERP상태'] || '').trim();
     if (ERP_LOCKED_STATUSES.indexOf(erpStatus) !== -1) {
@@ -2721,59 +2728,151 @@ function findPoRowByIndex_(site, rowIndex) {
   return row;
 }
 
-// 입고확인 화면의 "재고사용"/"구매필요"/"구매보류" 버튼: 재고사용(O,X) 컬럼에 O, X 또는 보류를 표시한다.
-// 재고사용(O)으로 확정되면 구매요청번호 컬럼에 "재고사용"이라고 표시해, 실제 구매 없이 재고로
-// 충당했음을 구매발주및입고 시트에서 바로 알 수 있게 한다. 이후 구매필요/구매보류로 다시 바뀌면
-// (구매완료 이후에는 이 함수 자체가 막히므로, 그 전 단계에서 되돌리는 경우) 자동 입력했던 "재고사용"
-// 표시만 지워 실제 구매요청번호와 혼동되지 않게 한다.
+// 입고확인 화면 판정 버튼(하이닉스 5단계, 자재담당자·관리자). body: { site, pin, rowIndex, value, extraQty }
+//  - value 'O'      = [출고만]  : 재고사용 O(화면 '출고 가능'), 구매요청번호 칸에 '재고사용' 표시. 구매 없음.
+//  - value 'REFILL' = [출고+보충]: 재고사용 X + 보충 Y. 재고로 출고하고(요청출고), 같은 행이 구매대기(청구서 대상)가 되어
+//                     입고되면 재고로만 귀속한다.
+//  - value 'X'      = [구매필요]: 재고사용 X. 구매 → 입고 → [출고]로 요청자에게. extraQty(선택, 기본 0) > 0이면 같은 자재의
+//                     재고보충 행(신청자 = 판정한 담당자, 라인구매번호 = 요청 행과 같음)을 따로 만든다(요청 행 수량은 그대로).
+//  직접출고(예전 출고보충) 행은 지금처럼 O(구매 안 함) / X(구매필요)만 받는다. 재고보충 행은 판정하지 않는다.
+//  판정 바꾸기(되돌리기): 출고 전(누적출고수량 0)이고 구매완료 전(STOCK_USAGE_LOCKED_STATUSES)·ERP 청구서 등록 전이면 다시 누를 수 있다.
+//    다시 판정하면 이 요청 행에서 만든 재고보충 행 중 아직 구매 전인 행은 취소한다(같은 추가 구매가 두 번 걸리지 않게).
+//  재고 부족: [출고만]/[출고+보충]은 현재고가 요청수량 이상일 때만(자재코드 '환경안전용품'은 재고 관리 제외라 검사 안 함).
+//  TODO(부분출고): 재고가 요청수량보다 적을 때 있는 만큼만 [출고만]/[출고+보충]으로 줄지 현장 확인 중 — 지금은 막는다.
 function updateStockUsage_(body) {
   const lock = scriptLock_();
   lock.waitLock(30000);
   try {
     const site = assertSite_(body.site);
-    assertManagerRole_(body.pin);
-    const raw = String(body.value || '').trim();
-    const value = raw === '보류' ? raw : raw.toUpperCase();
-    if (value !== 'O' && value !== 'X' && value !== '보류') throw new Error('올바르지 않은 값입니다.');
+    const user = assertManagerRole_(body.pin);
+    const raw = String(body.value || '').trim().toUpperCase();
+    if (raw === '보류') throw new Error('구매보류는 없어졌습니다. 앱을 새로고침하세요.');
+    if (raw !== 'O' && raw !== 'X' && raw !== 'REFILL') throw new Error('올바르지 않은 값입니다.');
+    const extraQty = raw === 'X' ? Math.max(0, Math.floor(Number(body.extraQty) || 0)) : 0;
 
+    const sheet = sheet_(poInSheetName_(site));
     const row = findPoRowByIndex_(site, body.rowIndex);
-    if (isSafetyStockRow_(row)) {
-      throw new Error('안전재고 건은 재고사용/구매필요/구매보류를 변경할 수 없습니다.');
-    }
+    if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 판정을 변경할 수 없습니다.');
+    if (isStockRefillRow_(row)) throw new Error('재고보충 행은 판정하지 않습니다(이미 구매필요로 등록된 재고용 구매).');
+    const replenish = isReplenishRow_(row);
+    if (replenish && raw === 'REFILL') throw new Error('직접출고 행은 구매 안 함/구매필요만 고를 수 있습니다.');
     const info = computeInboundStatus_(row);
+    if (info.status === '취소') throw new Error('취소된 요청은 판정을 변경할 수 없습니다.');
     if (STOCK_USAGE_LOCKED_STATUSES.indexOf(info.status) !== -1) {
-      throw new Error('구매완료 이후에는 재고사용/구매필요/구매보류를 변경할 수 없습니다.');
+      throw new Error('구매완료 이후에는 판정을 변경할 수 없습니다.');
     }
-    if (info.status === '취소') {
-      throw new Error('취소된 요청은 재고사용/구매필요/구매보류를 변경할 수 없습니다.');
+    if ((Number(row['누적출고수량']) || 0) > 0) throw new Error('이미 출고가 시작된 요청은 판정을 바꿀 수 없습니다.');
+    const erpStatus = erpStatusOf_(row);
+    if (ERP_LOCKED_STATUSES.indexOf(erpStatus) !== -1) {
+      throw new Error('ERP 청구서 ' + erpStatus + ' 상태라 판정을 바꿀 수 없습니다.');
     }
-    // 환경안전 취합: [안전용품구매]·출고 화면 [구매요청]으로 들어온 취합 건은 [환경안전 취합] 화면에서만 처리한다.
+    // 환경안전 취합: [안전용품구매]로 들어온 취합 건은 [환경안전 취합] 화면에서만 처리한다.
     // 이미 취합 확정(취합번호 있음)된 건도 취합 묶음이 어긋나지 않게 여기서 바꾸지 않는다.
     const collectNo = String(row[ENV_COLLECT_NO_COLUMN] || '').trim();
-    if (collectNo || (isEnvCollectWaitingRow_(row) && isBuyThenOutRow_(row))) {
+    if (collectNo || (isEnvCollectWaitingRow_(row) && purchaseRouteOf_(row) === SAFETY_SUPPLY_ZONE)) {
       throw new Error('환경안전 취합 건입니다. [환경안전 취합] 화면에서 확정·제외·취소하세요.' + (collectNo ? ' (' + collectNo + ')' : ''));
     }
+    // 재고 부족이면 [출고만]/[출고+보충] 불가(직접출고 행의 O는 '구매 안 함'이라 재고와 무관).
+    if (!replenish && (raw === 'O' || raw === 'REFILL') && !isEnvSafetyCode_(row['자재코드'])) {
+      const stock = getStockQty_(site, row['자재코드']);
+      const requested = Number(row['요청수량']) || 0;
+      if (stock < requested) throw new Error(`재고 부족 — 구매필요 (현재고 ${stock}, 요청 ${requested})`);
+    }
 
-    const updates = { '재고사용(O,X)': value };
-    // 하이닉스 4단계: 사용설비가 환경안전용품·소모품인 자재(출고보충 등)를 구매필요(X)로 정하면 바로 구매대기가 아니라
-    // 취합대기로 보낸다(환경안전은 모았다가 한 번에 구매). 재고사용(O)/보류로 바꾸면 취합대기를 푼다.
-    if (value === 'X') {
+    const stockUse = raw === 'O' ? 'O' : 'X';
+    const updates = { '재고사용(O,X)': stockUse, [REFILL_COLUMN]: raw === 'REFILL' ? 'Y' : '' };
+    // 하이닉스 4단계: 사용설비가 환경안전용품·소모품인 자재를 구매(X)로 정하면 바로 구매대기가 아니라 취합대기로 보낸다
+    // (환경안전은 모았다가 한 번에 구매). 출고만(O)으로 바꾸면 취합대기를 푼다. [출고+보충]도 구매가 걸리므로 같다.
+    if (stockUse === 'X') {
       if (!isEnvSafetyValue_(row['자재코드']) && isEnvCollectEquipment_(usedEquipmentOf_(site, row['자재코드']))) {
         updates[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
       }
     } else if (isEnvCollectWaitingRow_(row)) {
       updates[ENV_COLLECT_STATE_COLUMN] = '';
     }
-    if (value === 'O') {
+    if (stockUse === 'O') {
       updates['구매요청번호'] = '재고사용';
     } else if (String(row['구매요청번호'] || '').trim() === '재고사용') {
       updates['구매요청번호'] = '';
     }
-    updateRow_(sheet_(poInSheetName_(site)), row._row, updates);
-    return poRowToInboundView_(site, findPoRowByIndex_(site, body.rowIndex));
+    updateRow_(sheet, row._row, updates);
+
+    // 다시 판정: 이 요청 행에서 만든 재고보충 행 중 아직 구매 전인 행은 취소한다.
+    const refillResult = replenish ? { cancelled: 0, kept: 0 } : cancelOpenStockRefillRows_(site, sheet, row);
+    let extraCreated = 0;
+    if (extraQty > 0) {
+      if (replenish) throw new Error('직접출고 행에는 추가 구매 수량을 넣을 수 없습니다.');
+      appendStockRefillRow_(site, sheet, row, extraQty, user);
+      extraCreated = extraQty;
+    }
+    const view = poRowToInboundView_(site, findPoRowByIndex_(site, body.rowIndex));
+    view.extraCreated = extraCreated;
+    view.extraCancelled = refillResult.cancelled;
+    view.extraKept = refillResult.kept;
+    return view;
   } finally {
     lock.releaseLock();
   }
+}
+
+// 요청 행(row)에서 만든 재고보충 행: 같은 라인구매번호 + 같은 자재코드 + 구매경로 재고보충.
+// 아직 구매 전(구매대기·취합대기, ERP 청구서 등록 전)인 행은 취소하고, 이미 진행된 행은 그대로 둔다. 락 안에서 호출한다.
+function cancelOpenStockRefillRows_(site, sheet, row) {
+  const no = String(row['라인구매번호'] || '').trim();
+  if (!no) return { cancelled: 0, kept: 0 };
+  const code = normalizeMaterialCode_(row['자재코드']);
+  let cancelled = 0;
+  let kept = 0;
+  readAll_(sheet).forEach(r => {
+    if (!isStockRefillRow_(r) || String(r['라인구매번호'] || '').trim() !== no ||
+      normalizeMaterialCode_(r['자재코드']) !== code || isCancelledRow_(r)) return;
+    const status = computeInboundStatus_(r).status;
+    const open = (status === '구매대기' || status === ENV_COLLECT_WAITING) && ERP_LOCKED_STATUSES.indexOf(erpStatusOf_(r)) === -1 &&
+      !String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+    if (!open) { kept++; return; }
+    const u = { '재고사용(O,X)': '취소' };
+    if (!hasRealPurchaseReqNo_(r)) u['구매요청번호'] = '취소';
+    updateRow_(sheet, r._row, u);
+    cancelled++;
+  });
+  return { cancelled, kept };
+}
+
+// [구매필요] 추가 구매 수량 → 재고보충 행 1개. 요청 행의 자재·라인구매번호를 따르고, 신청자는 판정한 담당자.
+// 재고사용 X(구매대기), 출고 대상 아님(입고되면 재고로만). 구매유형은 기존 제안 규칙, 환경안전 자재는 취합대기.
+function appendStockRefillRow_(site, sheet, row, qty, user) {
+  const itemId = String(row['자재코드'] || '').trim();
+  const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
+  const newRow = Object.assign({
+    '요청일자': today,
+    '신청자': user.name,
+    '라인': '',
+    '구매경로': ROUTE_STOCK_REFILL,
+    '자재코드': itemId,
+    '자재명': row['자재명'] || '',
+    '규격': row['규격'] || '',
+    '필요일자': '',
+    '요청수량': qty,
+    '현재고수량': getStockQty_(site, itemId),
+    '재고사용(O,X)': 'X',
+    '누적입고수량': '',
+    '잔여수량': qty,
+    '입고여부': '미입고',
+    '최종입고일': '',
+    '라인구매번호': row['라인구매번호'] || '',
+    '비고': '[' + ROUTE_STOCK_REFILL + '] ' + (row['신청자'] || '') + ' 요청(' + row._row + '행) 구매필요 판정 때 추가 구매'
+  }, fcodeFields_(fcodeOf_(row)));
+  try {
+    const ctx = proposalContext_(site);
+    const v = proposalToRowValues_(proposeTypeForRow_(newRow, ctx));
+    if (v['구매유형코드'] || v['유형상태']) Object.assign(newRow, v);
+    if (!isEnvSafetyValue_(itemId) && isEnvCollectEquipment_(ctx.equipmentOf(newRow))) {
+      newRow[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
+    }
+  } catch (err) {
+    Logger.log('재고보충 구매유형 제안 실패 [' + site + ' ' + itemId + ']: ' + (err && err.message || err));
+  }
+  appendRow_(sheet, newRow);
 }
 
 // 입고확인 화면의 "입고" 버튼 1단계: 실제로 반영하지 않고 요청수량/누적입고수량만 빠르게 읽어,
@@ -2847,29 +2946,11 @@ function inboundByManager_(body) {
 
     // 재고 시트 현재고 += 입고수량 (최종업데이트일도 함께 갱신됨, setStockQuantity_ 참고).
     // 현재고는 이벤트 기반 누적값이라 모든 경로가 이번에 바뀐 수량만큼만 직접 증감한다.
+    // 하이닉스 5단계: 입고 후 "바로 출고" 창은 없앴다. 구매필요 행은 입고 후 [출고]로 요청자에게 내보내고,
+    // [출고+보충]·직접출고·재고보충 행의 입고분은 재고로만 귀속한다.
     incrementStockQuantity_(site, row['자재코드'], qty, item);
 
-    // 구매후출고 건 입고 후 "바로 출고할까요?"에서 예: 입고한 수량만큼 이 구매 행에 연결된 출고(출고보충 없음).
-    // 출고가 실패해도 입고는 그대로 두고(출고 대기로 남음) 사유를 돌려준다.
-    let shippedNow = 0;
-    let shipError = '';
-    if (body.thenOutbound === true) {
-      const fresh = findPoRowByIndex_(site, body.rowIndex);
-      try {
-        if (!isBuyThenOutRow_(fresh) || isConvertedRow_(fresh)) throw new Error('구매후출고 건이 아닙니다.');
-        assertWithinOutboundLimit_(fresh, (Number(fresh['누적출고수량']) || 0) + qty);
-        assertLinkedOutboundStock_(site, fresh, qty);
-        shipPoRow_(site, fresh, qty, assertManagerRole_(body.pin), body.note || '');
-        shippedNow = qty;
-      } catch (err) {
-        shipError = String(err && err.message || err);
-      }
-    }
-
-    const view = poRowToInboundView_(site, findPoRowByIndex_(site, body.rowIndex));
-    view.shippedNow = shippedNow;
-    view.shipError = shipError;
-    return view;
+    return poRowToInboundView_(site, findPoRowByIndex_(site, body.rowIndex));
   } finally {
     lock.releaseLock();
   }
@@ -2885,10 +2966,7 @@ function checkOutboundQty_(body) {
   const site = assertSite_(body.site);
   assertManagerRole_(body.pin);
   const row = findPoRowByIndex_(site, body.rowIndex);
-  if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 이 화면에서 출고할 수 없습니다.');
-  if (isReplenishRow_(row)) throw new Error(REPLENISH_NO_OUTBOUND_MESSAGE);
-  if (isConvertedRow_(row)) throw new Error(CONVERTED_NO_LINKED_OUTBOUND_MESSAGE);
-  if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료 처리된 요청입니다.');
+  assertRequestOutboundRow_(row);
   const qty = parseOutboundQty_(body.quantity);
   assertWithinOutboundLimit_(row, (Number(row['누적출고수량']) || 0) + qty);
 
@@ -2906,29 +2984,28 @@ function checkOutboundQty_(body) {
     shipLimitQty, shippableQty: Math.max(0, shipLimitQty - shippedCumulative) };
 }
 
-// 출고보충 행은 이미 출고된 수량을 채우는 구매라서, 입고확인 화면의 [출고] 버튼 대상이 아니다.
-const REPLENISH_NO_OUTBOUND_MESSAGE = '출고보충 건은 이미 출고된 수량을 채우는 구매라 이 화면에서 출고하지 않습니다.';
-const CONVERTED_NO_LINKED_OUTBOUND_MESSAGE = '재고 전환된 구매후출고 건입니다. 출고 화면에서 일반 출고하세요.';
+// 직접출고(예전 출고보충)·재고보충 행은 재고를 채우는 구매라서, 입고확인 화면의 [출고] 버튼 대상이 아니다.
+const REPLENISH_NO_OUTBOUND_MESSAGE = '직접출고·재고보충 건은 재고를 채우는 구매라 요청자에게 출고하지 않습니다.';
+const CONVERTED_NO_LINKED_OUTBOUND_MESSAGE = '재고 전환된 구매후출고 건입니다. 출고 화면에서 출고하세요.';
 
-// 구매 행에 연결된 출고의 재고 검증(락 안/밖 공용).
-//  - 구매후출고 행: 이 행의 대기 수량 안에서만(상한 검증은 assertWithinOutboundLimit_) + 현재고 이하.
-//  - 그 밖의 행(일반·세정·수리 구매, 재고사용 O): 다른 구매후출고 건의 예약 재고는 쓸 수 없다(가용 재고 이하).
-function assertLinkedOutboundStock_(site, row, qty, stockQty) {
-  const current = stockQty == null ? getStockQty_(site, row['자재코드']) : stockQty;
-  if (isBuyThenOutRow_(row) && !isConvertedRow_(row)) {
-    if (qty > current) throw new Error(`재고 부족: 현재고 ${current}, 출고 요청 ${qty}`);
-    return;
-  }
-  const w = (loadWaitingMap_(site)[String(row['자재코드']).trim()] || { qty: 0 }).qty;
-  const available = Math.max(0, current - w);
-  if (qty > available) {
-    throw new Error(`재고 부족: 가용 재고 ${available}` + (w ? ` (현재고 ${current} 중 출고 대기 ${w}개는 구매후출고 예약분)` : '') + `, 출고 요청 ${qty}`);
-  }
+// 요청출고(구매 행에 연결된 출고) 대상 행인지 검사(입고확인 [출고], 출고 화면 요청 건 출고 공용).
+function assertRequestOutboundRow_(row) {
+  if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 이 화면에서 출고할 수 없습니다.');
+  if (isStockOnlyPurchaseRow_(row)) throw new Error(REPLENISH_NO_OUTBOUND_MESSAGE);
+  if (isConvertedRow_(row)) throw new Error(CONVERTED_NO_LINKED_OUTBOUND_MESSAGE);
+  if (isCancelledRow_(row)) throw new Error('취소된 요청입니다.');
+  if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료 처리된 요청입니다.');
 }
 
-// 구매 행 하나에 연결된 출고(입고확인 [출고], 입고 후 바로 출고, 출고 화면의 구매 후 출고 건 출고 공용). 락 안에서 호출한다.
-// 출고 시트 한 줄(라인구매번호 포함, 비고 = 출고 특이사항 + 키파운드리면 KEY-FOUNDRY) → 현재고 차감 → 누적출고수량 갱신.
-// 출고보충 구매는 만들지 않는다. 재고 검증은 호출부가 먼저 한다. 반환: 거래코드.
+// 구매 행에 연결된 출고의 재고 검증(락 안/밖 공용): 현재고 이하. 5단계에서 예약 재고(출고 대기)는 없앴다.
+function assertLinkedOutboundStock_(site, row, qty, stockQty) {
+  const current = stockQty == null ? getStockQty_(site, row['자재코드']) : stockQty;
+  if (qty > current) throw new Error(`재고 부족: 현재고 ${current}, 출고 요청 ${qty}`);
+}
+
+// 구매 행 하나에 연결된 출고 = 요청출고(입고확인 [출고], 출고 화면 "요청 건으로 출고" 공용). 락 안에서 호출한다.
+// 출고 시트 한 줄(라인구매번호 포함, 출고구분 요청출고, 비고 = 출고 특이사항 + 키파운드리면 KEY-FOUNDRY) → 현재고 차감
+// → 누적출고수량 갱신. 직접출고 보충 행은 만들지 않는다(출고+보충 행은 그 행 자체가 구매). 재고 검증은 호출부가 먼저 한다.
 function shipPoRow_(site, row, qty, worker, userNote) {
   const itemId = row['자재코드'];
   let item;
@@ -2941,7 +3018,7 @@ function shipPoRow_(site, row, qty, worker, userNote) {
   const txId = logTransaction_(site, {
     itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit,
     zone: row['라인'] || '', quantity: qty, worker: worker.name,
-    lineOrderNo: row['라인구매번호'] || '',
+    lineOrderNo: row['라인구매번호'] || '', outKind: OUT_KIND_REQUEST,
     // 구매 행 특이사항에 '무상'이 있으면(출고 화면 [구매요청] 무상 등) 출고 비고에도 '무상'을 넣어 무상 출고로 등록한다.
     note: outboundNoteFor_(userNote, isKeyFoundryRow_(row), isFreeNoteRow_(row))
   });
@@ -2958,8 +3035,8 @@ function shipPoRow_(site, row, qty, worker, userNote) {
   return txId;
 }
 
-// 입고확인 화면의 "출고완료" 버튼: 재고사용(O) 또는 입고완료 상태인 요청을 그 라인으로 출고 처리한다.
-// 하이닉스: 이 버튼(구매 버튼으로 산 건의 출고)은 출고보충 구매 행을 만들지 않는다(보충은 QR/검색 출고만).
+// 입고확인 화면의 "출고" 버튼(요청출고): 출고 가능(O)·출고+보충 또는 입고(부분입고 포함)된 구매필요 요청을 출고 처리한다.
+// 하이닉스: 이 버튼은 직접출고 보충 구매 행을 만들지 않는다(보충은 요청 없는 출고 화면 출고만).
 // 입력받은 수량만큼만 그 행의 누적출고수량에 더하고(선입선출로 다른 행을 건드리지 않음),
 // 누적출고수량과 요청수량을 비교해 출고여부를 부분출고/출고완료로 자동 판정한다.
 // 출고 시트에도 이번에 출고한 수량만큼 한 줄을 기록한다(라인구매번호 포함, 추후 QR 출고 연동용).
@@ -2970,16 +3047,12 @@ function outboundComplete_(body) {
     const site = assertSite_(body.site);
     const worker = assertManagerRole_(body.pin);
     const row = findPoRowByIndex_(site, body.rowIndex);
-
-    if (isSafetyStockRow_(row)) throw new Error('안전재고 건은 이 화면에서 출고할 수 없습니다.');
-    if (isReplenishRow_(row)) throw new Error(REPLENISH_NO_OUTBOUND_MESSAGE);
-    if (isConvertedRow_(row)) throw new Error(CONVERTED_NO_LINKED_OUTBOUND_MESSAGE);
-    if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료 처리된 요청입니다.');
+    assertRequestOutboundRow_(row);
 
     const stockUse = String(row['재고사용(O,X)'] || '').trim().toUpperCase();
     const cumulativeIn = Number(row['누적입고수량']) || 0;
-    if (stockUse !== 'O' && cumulativeIn <= 0) {
-      throw new Error('재고사용 또는 입고(부분입고 포함) 상태에서만 출고완료 처리할 수 있습니다.');
+    if (stockUse !== 'O' && !isRefillRow_(row) && cumulativeIn <= 0) {
+      throw new Error('출고 가능·출고+보충 또는 입고(부분입고 포함) 상태에서만 출고할 수 있습니다.');
     }
 
     // 락 안에서 방금 읽은 최신 행 기준으로, 이번 수량을 더한 누적출고수량이 상한(일반 건: 누적입고수량,
@@ -2987,7 +3060,7 @@ function outboundComplete_(body) {
     const qty = parseOutboundQty_(body.quantity);
     assertWithinOutboundLimit_(row, (Number(row['누적출고수량']) || 0) + qty);
 
-    // 출고수량은 현재 재고수량을 초과할 수 없다. 하이닉스: 구매후출고 행이 아니면 다른 건의 출고 대기(예약) 수량도 쓸 수 없다.
+    // 출고수량은 현재 재고수량을 초과할 수 없다.
     // 자재코드 '환경안전용품'은 재고 관리 제외라 재고 0이어도 출고한다(차감도 하지 않음).
     if (!isEnvSafetyCode_(row['자재코드'])) assertLinkedOutboundStock_(site, row, qty);
 
@@ -3019,11 +3092,22 @@ function editInboundQty_(body) {
     const info = computeInboundStatus_(row);
     const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
     const requested = Number(row['요청수량']) || 0;
-    const isOutboundEdit = info.status === '출고완료' || info.status === '부분출고';
-    const target = isOutboundEdit ? 'outbound' : (info.status === '입고완료' ? 'inbound' : '');
-    if (body.target && target && body.target !== target) {
-      throw new Error('화면 상태와 시트 상태가 다릅니다(현재 ' + info.status + '). 새로고침 후 다시 시도하세요.');
+    let target;
+    if (info.refill) {
+      // [출고+보충] 행은 출고와 입고가 따로 진행된다: 화면이 보낸 target으로 고르고, 그 단계가 맞는지 확인한다.
+      const canOut = (Number(row['누적출고수량']) || 0) > 0;
+      const canIn = info.status === '입고완료';
+      target = body.target === 'inbound' ? (canIn ? 'inbound' : '')
+        : body.target === 'outbound' ? (canOut ? 'outbound' : '')
+        : (canOut ? 'outbound' : (canIn ? 'inbound' : ''));
+      if (body.target && !target) throw new Error('화면 상태와 시트 상태가 다릅니다. 새로고침 후 다시 시도하세요.');
+    } else {
+      target = (info.status === '출고완료' || info.status === '부분출고') ? 'outbound' : (info.status === '입고완료' ? 'inbound' : '');
+      if (body.target && target && body.target !== target) {
+        throw new Error('화면 상태와 시트 상태가 다릅니다(현재 ' + info.status + '). 새로고침 후 다시 시도하세요.');
+      }
     }
+    const isOutboundEdit = target === 'outbound';
 
     let qty = Number(body.quantity);
     if (body.quantity === '' || body.quantity == null || String(body.quantity).trim() === '' ||
@@ -3036,7 +3120,7 @@ function editInboundQty_(body) {
       ? { ItemID: row['자재코드'], ItemName: row['자재명'] || '', Spec: row['규격'] || '', Unit: '' }
       : assertItemExists_(row['자재코드']);
 
-    if (info.status === '입고완료') {
+    if (target === 'inbound') {
       if (qty > requested) qty = requested;
       const lastDate = sheetDateStr_(row['최종입고일']);
       if (lastDate !== today) throw new Error('당일 건만 수정 가능합니다.');
@@ -3060,10 +3144,7 @@ function editInboundQty_(body) {
       const shippedBefore = Number(row['누적출고수량']) || 0;
       // 출고를 늘리는 수정은 늘어난 만큼 재고가 있어야 한다(출고 처리와 동일한 재고 검증).
       const increase = qty - shippedBefore;
-      if (increase > 0 && !stockExempt) {
-        // 구매후출고 행이 아니면 다른 건의 출고 대기(예약) 수량은 쓸 수 없다.
-        assertLinkedOutboundStock_(site, row, increase);
-      }
+      if (increase > 0 && !stockExempt) assertLinkedOutboundStock_(site, row, increase);
       const outboundStatus = qty <= 0 ? '' : (qty < requested ? '부분출고' : '출고완료');
       updateRow_(sheet_(poInSheetName_(site)), row._row, {
         '누적출고수량': qty,
@@ -3095,8 +3176,9 @@ function stockIn_(body) {
     const qty = Number(quantity);
     if (!qty || qty <= 0) throw new Error('입고 수량은 0보다 커야 합니다.');
     if (isEnvSafetyCode_(itemId)) throw new Error('환경안전용품은 재고 관리 제외 품목이라 입고하지 않습니다.');
+    // 하이닉스 5단계: 입고(QR·OCR 스캔 입고)는 자재담당자·관리자만. 라인담당자는 요청만 한다.
+    assertManagerRole_(pin);
     const item = assertItemExists_(itemId);
-    handleLogin_(pin);
 
     // 발주 이력이 전혀 없는 자재는 입고를 막는다 (프런트엔드에서도 막지만, 서버에서도 한 번 더 검증).
     const openPos = findOpenPurchaseOrders_(site, itemId);
@@ -3124,72 +3206,18 @@ function stockIn_(body) {
   }
 }
 
-// QR 스캔 출고 전용 선입선출 장부 처리. 실제 재고 차감은 stockOut_이 (건별로 나눠) 기록하는
-// 출고 행들의 합으로 이루어지므로, 여기서는 구매발주및입고 시트의 누적출고수량/출고여부/최종출고일만
-// 갱신하고, 각 건에서 얼마나 차감했는지(라인구매번호 + 차감수량)를 배열로 돌려준다 — 호출부가 그
-// 배열을 그대로 출고 시트에 건별 행으로 나눠 기록한다.
-// 같은 자재코드 + 같은 라인(zone)의 행만 대상으로 하며(다른 라인 구매 건은 건드리지 않음),
-// 취소 건은 제외하고, 입고완료/부분입고(누적입고수량 > 0) 또는 재고사용(O) 건을 모두 대상에 포함한다
-// (재고사용(O) 건은 실제 입고를 받지 않으므로 최종입고일로는 걸러낼 수 없다).
-// 요청일자 오름차순(오래된 건부터)으로 스캔 수량이 남는 동안 순서대로 채운다.
-function applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty) {
-  const sheet = sheet_(poInSheetName_(site));
-  const rows = readAll_(sheet).filter(r => {
-    if (String(r['자재코드']) !== String(itemId)) return false;
-    if (String(r['라인'] || '').trim() !== String(zone).trim()) return false;
-    if (isCancelledRow_(r)) return false;
-    // 출고보충 행은 출고로 생긴 "채울 구매"이므로 출고 대상이 아니다(같은 출고가 다시 잡히지 않게).
-    if (isReplenishRow_(r)) return false;
-    // 구매후출고 행(재고 전환 전)은 그 요청자에게 나갈 예약분이라 일반 출고가 "출고됨"으로 잡지 않는다.
-    if (isBuyThenOutRow_(r) && !isConvertedRow_(r)) return false;
-    const cumulativeIn = Number(r['누적입고수량']) || 0;
-    return isStockCoveredRow_(r) || cumulativeIn > 0;
-  });
-  rows.sort((a, b) => {
-    const da = a['요청일자'] ? new Date(a['요청일자']).getTime() : Infinity;
-    const db = b['요청일자'] ? new Date(b['요청일자']).getTime() : Infinity;
-    if (da !== db) return da - db;
-    return (a._row || 0) - (b._row || 0);
-  });
-
-  const allocations = [];
-  let remaining = qty;
-  for (let i = 0; i < rows.length && remaining > 0; i++) {
-    const po = rows[i];
-    const requested = Number(po['요청수량']) || 0;
-    const before = Number(po['누적출고수량']) || 0;
-    const openQty = requested - before;
-    if (openQty <= 0) continue;
-
-    const applied = Math.min(openQty, remaining);
-    const cumulative = before + applied;
-    const status = cumulative < requested ? '부분출고' : '출고완료';
-
-    updateRow_(sheet, po._row, {
-      '누적출고수량': cumulative,
-      '출고여부': status,
-      '최종출고일': Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd')
-    });
-
-    allocations.push({ lineOrderNo: po['라인구매번호'] || '', appliedQty: applied });
-    remaining -= applied;
-  }
-  return allocations;
-}
-
-// QR 스캔 출고 / 검색 출고 (하이닉스 흐름: 재고에서 먼저 출고하고, 출고한 수량만큼 구매를 걸어 채운다).
-//  body: { site, pin, quantity, itemId } 또는 세트 { site, pin, quantity, setName("*** 세트명") }
+// 출고 화면 출고(QR 스캔 / 검색, 하이닉스 5단계). 자재담당자·관리자만.
+//  body: { site, pin, quantity, itemId, note, requestRowIndex } 또는 세트 { site, pin, quantity, setName("*** 세트명"), note }
 //  1) 출고할 자재 목록을 만든다. 세트는 묶음자재 시트 기준으로 구성 자재별(구성수량 × 세트수량)로 푼다.
 //     세트 자체는 재고·출고·구매 행에 남지 않는다.
 //  2) 모든 자재의 현재고를 먼저 검사해, 하나라도 부족하면 아무것도 바꾸지 않고 부족한 자재를 모두 적어 거부한다.
-//  3) 자재마다 기존과 같이 구매 건 선입선출 장부 처리(출고보충 행 제외) → 출고 시트 기록 → 현재고 차감.
-//  4) 출고한 자재·수량만큼 구매발주및입고 시트에 출고보충 행을 만든다(appendReplenishRows_, 재고사용 빈칸 =
-//     재고확인중 → 자재담당자가 입고확인 화면에서 재고사용(O)/구매필요(X)로 판정).
-//  하이닉스 3단계:
-//  - body.note: 출고 특이사항(출고 시트 비고). 담은 목록 전체에 같은 값.
-//  - body.useWaiting === true: 출고 대기(구매후출고, 입고됐지만 미출고) 건이 있는 자재는 그 건에 연결된 출고로 먼저
-//    처리한다(오래 기다린 건부터, 출고보충 없음, 키파운드리면 비고에 KEY-FOUNDRY). 남는 수량만 일반 재고 출고.
-//  - 일반 재고 출고는 가용 재고(현재고 - 출고 대기)까지만 허용한다.
+//  3) requestRowIndex(앱의 "OOO님 요청(N개) 건으로 출고할까요?"에서 예): 그 요청 행에 연결된 요청출고로 처리한다
+//     (요청 행에 남은 수량까지, 보충 행 생성 없음). 판정 전(입고 요청) 행이었다면 [출고+보충]으로 판정한 것으로 본다.
+//     단품만 해당(세트는 묻지 않는다).
+//  4) 나머지 수량은 직접출고: 출고 시트(출고구분 직접출고) 기록 → 현재고 차감 → 같은 수량의 직접출고 구매 행
+//     (appendReplenishRows_, 재고사용 빈칸 = 자재담당자 O/X 판정 대기).
+//     5단계: 직접출고는 다른 요청 행을 선입선출로 "출고됨" 처리하지 않는다(요청 행은 요청출고로만 닫힌다).
+//  body.note: 출고 특이사항(출고 시트 비고). 담은 목록 전체에 같은 값.
 function stockOut_(body) {
   const lock = scriptLock_();
   lock.waitLock(30000);
@@ -3198,46 +3226,55 @@ function stockOut_(body) {
     const zone = assertZone_(site, body.zone);
     const qty = Number(body.quantity);
     if (!qty || qty <= 0) throw new Error('출고 수량은 0보다 커야 합니다.');
-    const worker = handleLogin_(body.pin);
+    const worker = assertManagerRole_(body.pin);
     const note = String(body.note || '').trim();
 
     const setName = String(body.setName || '').trim() ||
       (isSetItemName_(body.itemName) && !String(body.itemId || '').trim() ? String(body.itemName).trim() : '');
     const lines = resolveOutboundLines_(site, body.itemId, setName, qty);
 
-    const poRows = readAll_(sheet_(poInSheetName_(site)));
-    const waitingMap = buildWaitingMap_(poRows);
-    const rowByIndex = {};
-    poRows.forEach(r => { rowByIndex[r._row] = r; });
-    // 자재별로 연결 출고(대기 건) 수량과 일반 출고 수량을 나눈다.
-    lines.forEach(l => {
-      l.links = [];
-      l.generalQty = l.qty;
-      if (body.useWaiting !== true || isEnvSafetyCode_(l.itemId)) return;
-      const w = waitingMap[String(l.itemId).trim()];
-      if (!w) return;
-      let left = l.qty;
-      w.rows.forEach(wr => {
-        if (left <= 0) return;
-        const take = Math.min(wr.qty, left);
-        l.links.push({ row: rowByIndex[wr.rowIndex], qty: take });
-        left -= take;
-      });
-      l.generalQty = left;
-    });
-    assertOutboundStock_(site, lines, setName, waitingMap);
+    // 요청 건으로 출고(단품만).
+    let link = null;
+    const reqIdx = Number(body.requestRowIndex) || 0;
+    if (reqIdx && !setName && lines.length === 1) {
+      const row = findPoRowByIndex_(site, reqIdx);
+      if (normalizeMaterialCode_(row['자재코드']) !== normalizeMaterialCode_(lines[0].itemId)) {
+        throw new Error('요청 행의 자재가 다릅니다(시트가 바뀌었을 수 있습니다). 새로고침 후 다시 시도하세요.');
+      }
+      const open = openRequestQtyOf_(row);
+      if (open <= 0) throw new Error('이미 출고됐거나 출고할 수 없는 요청입니다. 새로고침 후 다시 시도하세요.');
+      link = { row, qty: Math.min(open, qty) };
+    }
+    lines.forEach(l => { l.generalQty = l.qty - (link ? link.qty : 0); });
+    assertOutboundStock_(site, lines, setName);
+
+    let judgedRefill = false;
+    let linkedQty = 0;
+    if (link) {
+      let row = link.row;
+      if (computeInboundStatus_(row).status === '재고확인중') {
+        // 판정 전 요청 → [출고+보충]으로 판정(재고사용 X + 보충 Y, 환경안전 자재는 취합대기).
+        const u = { '재고사용(O,X)': 'X', [REFILL_COLUMN]: 'Y' };
+        if (!isEnvSafetyValue_(row['자재코드']) && isEnvCollectEquipment_(usedEquipmentOf_(site, row['자재코드']))) {
+          u[ENV_COLLECT_STATE_COLUMN] = ENV_COLLECT_WAITING;
+        }
+        if (String(row['구매요청번호'] || '').trim() === '재고사용') u['구매요청번호'] = '';
+        updateRow_(sheet_(poInSheetName_(site)), row._row, u);
+        row = findPoRowByIndex_(site, row._row);
+        judgedRefill = true;
+      }
+      assertRequestOutboundRow_(row);
+      assertWithinOutboundLimit_(row, (Number(row['누적출고수량']) || 0) + link.qty);
+      shipPoRow_(site, row, link.qty, worker, note);
+      linkedQty = link.qty;
+    }
 
     lines.forEach(l => {
-      l.linkedQty = 0;
-      l.links.forEach(lk => {
-        shipPoRow_(site, lk.row, lk.qty, worker, note);
-        l.linkedQty += lk.qty;
-      });
       l.txIds = l.generalQty > 0 ? recordOutboundLine_(site, l.item, l.generalQty, zone, worker, note) : [];
       l.stockAfter = isEnvSafetyCode_(l.itemId) ? '' : getStockQty_(site, l.itemId);
     });
 
-    // 출고보충 구매 행은 일반 재고 출고분만큼만 만든다(구매후출고 건에 연결된 출고는 보충하지 않음).
+    // 직접출고 구매 행은 직접출고분만큼만 만든다(요청 건에 연결된 출고는 보충 행을 만들지 않음).
     // 부가 처리라 실패해도 이미 끝난 출고는 그대로 성공 처리하고, 결과에 알린다.
     let replenished = 0;
     let replenishError = '';
@@ -3246,14 +3283,15 @@ function stockOut_(body) {
       replenished = appendReplenishRows_(site, worker, generalLines, setName, note);
     } catch (err) {
       replenishError = String(err && err.message || err);
-      Logger.log('출고보충 구매 행 등록 실패 [' + site + ']: ' + replenishError);
+      Logger.log('직접출고 구매 행 등록 실패 [' + site + ']: ' + replenishError);
     }
 
     return {
       newQuantity: lines.length === 1 ? lines[0].stockAfter : null,
-      components: lines.map(l => ({ itemId: l.itemId, itemName: l.item.ItemName, qty: l.qty, linkedQty: l.linkedQty,
-        stockAfter: l.stockAfter })),
-      linkedQty: lines.reduce((n, l) => n + l.linkedQty, 0),
+      components: lines.map(l => ({ itemId: l.itemId, itemName: l.item.ItemName, qty: l.qty, stockAfter: l.stockAfter })),
+      linkedQty,
+      judgedRefill,
+      requester: link ? (link.row['신청자'] || '') : '',
       replenished,
       replenishError
     };
@@ -3292,65 +3330,39 @@ function resolveOutboundLines_(site, itemId, setName, qty) {
 
 // 현재고보다 많은 수량은 출고할 수 없다(앱에서도 막지만 서버에서 다시 검증). 세트는 구성 자재 중 하나라도
 // 부족하면 세트 전체를 막고, 부족한 자재를 모두 메시지에 적는다. 자재코드 '환경안전용품'은 재고 관리 제외라 검사하지 않는다.
-// 하이닉스 3단계: 일반 출고분(generalQty)은 가용 재고(현재고 - 출고 대기)까지, 연결 출고분(linkedQty)은 현재고 안에서
-// (연결 출고분은 그 자재의 대기 수량에서 나오므로 합계가 현재고 이하이면 된다).
-function assertOutboundStock_(site, lines, setName, waitingMap) {
+function assertOutboundStock_(site, lines, setName) {
   const stockMap = buildStockMap_(site);
-  const wm = waitingMap || {};
   const short = [];
   lines.forEach(l => {
     if (isEnvSafetyCode_(l.itemId)) return;
-    const code = String(l.itemId).trim();
-    const current = stockMap[code] || 0;
-    const waiting = (wm[code] || { qty: 0 }).qty;
-    const general = l.generalQty == null ? l.qty : l.generalQty;
-    const linked = l.qty - general;
-    // 연결 출고분은 대기 수량을 줄이므로, 남은 대기 수량을 뺀 만큼이 일반 출고 가능 수량이다.
-    const available = Math.max(0, current - linked - Math.max(0, waiting - linked));
-    if (l.qty > current || general > available) {
-      short.push({ itemId: l.itemId, name: l.item.ItemName || '', current, waiting, available, need: general, unit: l.item.Unit || '' });
-    }
+    const current = stockMap[String(l.itemId).trim()] || 0;
+    if (l.qty > current) short.push({ itemId: l.itemId, name: l.item.ItemName || '', current, need: l.qty, unit: l.item.Unit || '' });
   });
   if (!short.length) return;
-  const desc = s => s.waiting
-    ? `가용 재고 ${s.available}${s.unit} (현재고 ${s.current} 중 출고 대기 ${s.waiting}개는 구매후출고 예약분), 출고 요청 ${s.need}${s.unit}`
-    : `현재고 ${s.current}${s.unit}, 출고 요청 ${s.need}${s.unit}`;
+  const desc = s => `현재고 ${s.current}${s.unit}, 출고 요청 ${s.need}${s.unit}`;
   if (!setName && short.length === 1) throw new Error('재고 부족: ' + desc(short[0]));
   throw new Error('재고 부족' + (setName ? ' (세트 ' + setName + ' 출고 불가)' : '') + ': ' +
     short.map(x => `${x.name}(${x.itemId}) ` + desc(x)).join(' / '));
 }
 
-// 자재 1건 출고 기록: 같은 자재+라인의 구매 건들을 선입선출로 "출고됨" 처리하고(출고보충 행 제외),
-// 매칭된 건별로 출고 시트에 행을 나눠 기록한 뒤(남는 수량은 라인구매번호 없이 한 줄) 현재고를 차감한다.
-// 출고 시트에 쓴 거래코드 목록을 돌려준다(출고보충 행의 출고거래코드 열에 남김). 락 안에서만 호출한다.
+// 자재 1건 직접출고 기록: 출고 시트에 한 줄(출고구분 직접출고, 라인구매번호 없음)을 쓰고 현재고를 차감한다.
+// 출고 시트에 쓴 거래코드 목록을 돌려준다(직접출고 구매 행의 출고거래코드 열에 남김). 락 안에서만 호출한다.
 function recordOutboundLine_(site, item, qty, zone, worker, note) {
   const itemId = item.ItemID;
-  const allocations = applyLineFifoOutboundBookkeeping_(site, itemId, zone, qty);
-  const txIds = [];
-  let remaining = qty;
-  allocations.forEach(a => {
-    txIds.push(logTransaction_(site, {
-      itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
-      quantity: a.appliedQty, worker: worker.name, lineOrderNo: a.lineOrderNo, note
-    }));
-    remaining -= a.appliedQty;
-  });
-  if (remaining > 0) {
-    txIds.push(logTransaction_(site, {
-      itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
-      quantity: remaining, worker: worker.name, note
-    }));
-  }
+  const txIds = [logTransaction_(site, {
+    itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
+    quantity: qty, worker: worker.name, note, outKind: OUT_KIND_DIRECT
+  })];
   decrementStockQuantity_(site, itemId, qty, item);
   return txIds;
 }
 
-// 출고한 자재·수량만큼 구매발주및입고 시트에 출고보충 행을 만든다(출고 1회 = 라인구매번호 1개).
+// 직접출고한 자재·수량만큼 구매발주및입고 시트에 직접출고 구매 행을 만든다(출고 1회 = 라인구매번호 1개).
 //  요청일자 = 출고일, 신청자 = 출고한 사람, 요청수량 = 출고수량, 현재고수량 = 출고 후 재고,
-//  재고사용(O,X) = 빈칸(= 화면 상태 '재고확인중', 자재담당자 판정 대기), 구매경로 = 출고보충,
-//  비고 = [출고보충](세트면 [세트: 세트명]도), 출고거래코드 = 출고 시트 거래코드(쉼표 구분).
+//  재고사용(O,X) = 빈칸(자재담당자가 구매 안 함(O)/구매필요(X)로 판정), 구매경로 = 직접출고(5단계 전 '출고보충'),
+//  비고 = [직접출고](세트면 [세트: 세트명]도), 출고거래코드 = 출고 시트 거래코드(쉼표 구분).
 // 자재코드 '환경안전용품'은 본사 지급 품목이라 보충하지 않는다. 구매유형은 기존 제안 규칙으로 정한다.
-// 하이닉스 4단계: 출고 특이사항(outNote)에 '무상'이 있으면 그 특이사항 전체를 출고보충 행 특이사항1에 넣는다
+// 하이닉스 4단계: 출고 특이사항(outNote)에 '무상'이 있으면 그 특이사항 전체를 직접출고 행 특이사항1에 넣는다
 // (무상으로 출고한 만큼 무상으로 구매해 채운다 — 유형 제안 특이사항 '무상' 규칙 → I-07 / C-05).
 // 반환: 만든 행 수.
 function appendReplenishRows_(site, worker, lines, setName, outNote) {
@@ -3390,7 +3402,7 @@ function appendReplenishRows_(site, worker, lines, setName, outNote) {
   try {
     ctx = proposalContext_(site);
   } catch (err) {
-    Logger.log('출고보충 구매유형 제안 준비 실패 [' + site + ']: ' + (err && err.message || err));
+    Logger.log('직접출고 구매유형 제안 준비 실패 [' + site + ']: ' + (err && err.message || err));
   }
   rows.forEach(p => {
     if (!ctx) return;
@@ -3398,7 +3410,7 @@ function appendReplenishRows_(site, worker, lines, setName, outNote) {
       const v = proposalToRowValues_(proposeTypeForRow_(p.row, ctx));
       if (v['구매유형코드'] || v['유형상태']) Object.assign(p.row, v);
     } catch (err) {
-      Logger.log('출고보충 구매유형 제안 실패 [' + site + ' ' + p.l.itemId + ']: ' + (err && err.message || err));
+      Logger.log('직접출고 구매유형 제안 실패 [' + site + ' ' + p.l.itemId + ']: ' + (err && err.message || err));
     }
   });
   rows.forEach(p => {
@@ -3408,34 +3420,6 @@ function appendReplenishRows_(site, worker, lines, setName, outNote) {
   return rows.length;
 }
 
-// 입고확인 [재고 전환](자재담당자·관리자): 구매후출고 건을 더 내보낼 일이 없을 때(고객사 취소 등) 남은 대기 수량을
-// 일반 재고로 돌린다. 재고 시트 현재고는 이미 입고 때 늘어나 있으므로 바꾸지 않고, 이 행의 예약만 푼다
-// (재고전환일시·재고전환자·재고전환사유 기록). 전환 뒤 입고되는 수량도 일반 재고가 되고, 일반 출고·출고보충이 정상 동작한다.
-function convertToStock_(body) {
-  const lock = scriptLock_();
-  lock.waitLock(30000);
-  try {
-    const site = assertSite_(body.site);
-    const worker = assertManagerRole_(body.pin);
-    const row = findPoRowByIndex_(site, body.rowIndex);
-    if (!isBuyThenOutRow_(row)) throw new Error('구매후출고 건만 재고 전환할 수 있습니다.');
-    if (isConvertedRow_(row)) throw new Error('이미 재고 전환된 건입니다.');
-    if (isCancelledRow_(row)) throw new Error('취소된 건입니다.');
-    if (isOutboundDoneRow_(row)) throw new Error('이미 출고완료된 건입니다.');
-    const released = waitingQtyOf_(row);
-    updateRow_(sheet_(poInSheetName_(site)), row._row, {
-      [CONVERT_DATE_COLUMN]: Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm'),
-      [CONVERT_USER_COLUMN]: worker.name,
-      [CONVERT_REASON_COLUMN]: String(body.reason || '').trim()
-    });
-    const view = poRowToInboundView_(site, findPoRowByIndex_(site, body.rowIndex));
-    view.releasedQty = released;
-    return view;
-  } finally {
-    lock.releaseLock();
-  }
-}
-
 // 건별 출고: 라인구매번호로 조회한 여러 자재를 한 번에 출고 처리한다 (건 하나당 락 1회).
 function stockOutByOrder_(body) {
   const lock = scriptLock_();
@@ -3443,7 +3427,7 @@ function stockOutByOrder_(body) {
   try {
     const site = assertSite_(body.site);
     const zone = assertZone_(site, body.zone);
-    const worker = handleLogin_(body.pin);
+    const worker = assertManagerRole_(body.pin);
     const orderNo = String(body.orderNo || '').trim();
     if (!orderNo) throw new Error('라인구매번호가 없습니다.');
     const items = Array.isArray(body.items) ? body.items : [];
@@ -3463,7 +3447,7 @@ function stockOutByOrder_(body) {
 
       logTransaction_(site, {
         itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit, zone,
-        quantity: qty, worker: worker.name
+        quantity: qty, worker: worker.name, outKind: OUT_KIND_DIRECT
       });
       decrementStockQuantity_(site, itemId, qty, item);
       count++;
@@ -3485,7 +3469,8 @@ function stockReturn_(body) {
   lock.waitLock(30000);
   try {
     const site = assertSite_(body.site);
-    const worker = handleLogin_(body.pin);
+    // 하이닉스 5단계: 반납은 자재담당자·관리자만.
+    const worker = assertManagerRole_(body.pin);
     const items = Array.isArray(body.items) ? body.items : [];
     if (!items.length) throw new Error('반납할 자재가 없습니다.');
 
@@ -3513,13 +3498,13 @@ function stockReturn_(body) {
       incrementStockQuantity_(site, itemId, qty, item);
       count++;
 
-      // 반납한 만큼 출고보충 구매도 줄인다(판정 전 행만). 부가 처리라 실패해도 반납은 그대로 성공.
+      // 반납한 만큼 직접출고 구매도 줄인다(판정 전 행만). 부가 처리라 실패해도 반납은 그대로 성공.
       try {
         const res = reduceReplenishOnReturn_(site, itemId, qty);
         if (res.message) messages.push((item.ItemName || itemId) + ': ' + res.message);
       } catch (err) {
-        Logger.log('반납 출고보충 차감 실패 [' + site + ' ' + itemId + ']: ' + (err && err.message || err));
-        messages.push((item.ItemName || itemId) + ': 출고보충 구매 행 차감 실패 - 시트에서 확인하세요');
+        Logger.log('반납 직접출고 차감 실패 [' + site + ' ' + itemId + ']: ' + (err && err.message || err));
+        messages.push((item.ItemName || itemId) + ': 직접출고 구매 행 차감 실패 - 시트에서 확인하세요');
       }
     });
 
@@ -3530,11 +3515,11 @@ function stockReturn_(body) {
   }
 }
 
-// 반납 시 출고보충 구매 행 차감(출고 취소 버튼은 따로 없다).
-// 같은 자재의 출고보충 행 중 아직 판정 전(화면 상태 재고확인중 = 재고사용(O,X) 빈칸, ERP상태 빈칸)인 행을
+// 반납 시 직접출고 구매 행 차감(출고 취소 버튼은 따로 없다).
+// 같은 자재의 직접출고 행 중 아직 판정 전(화면 상태 재고확인중 = 재고사용(O,X) 빈칸, ERP상태 빈칸)인 행을
 // 최근 것부터(요청일자 내림차순, 같으면 아래 행부터) 찾아 반납 수량만큼 요청수량/잔여수량을 줄이고,
 // 0이 되면 그 행을 취소(재고사용(O,X)=취소, 구매요청번호=취소)한다. 비고에 [반납차감 N]을 덧붙인다.
-// 이미 판정(O/X/보류)됐거나 ERP 등록된 분량은 바꾸지 않고, 남은 수량을 안내 문구로 돌려준다.
+// 이미 판정(O/X)됐거나 ERP 등록된 분량은 바꾸지 않고, 남은 수량을 안내 문구로 돌려준다.
 // 반환 { reduced: 줄인 수량, cancelled: 취소한 행 수, leftover: 줄이지 못한 수량, message }. 락 안에서 호출한다.
 function reduceReplenishOnReturn_(site, itemId, qty) {
   const sheet = sheet_(poInSheetName_(site));
@@ -3573,9 +3558,9 @@ function reduceReplenishOnReturn_(site, itemId, qty) {
   });
 
   const parts = [];
-  if (reduced) parts.push('출고보충 구매 ' + reduced + '개 차감' + (cancelled ? '(' + cancelled + '건 취소)' : ''));
+  if (reduced) parts.push('직접출고 구매 ' + reduced + '개 차감' + (cancelled ? '(' + cancelled + '건 취소)' : ''));
   if (remaining > 0 && all.length) {
-    parts.push('나머지 ' + remaining + '개는 출고보충 구매가 이미 판정/ERP 등록되어 그대로 두었습니다 (입고확인 화면에서 확인)');
+    parts.push('나머지 ' + remaining + '개는 직접출고 구매가 이미 판정/ERP 등록되어 그대로 두었습니다 (입고확인 화면에서 확인)');
   }
   return { reduced, cancelled, leftover: remaining, message: parts.join(', ') };
 }
@@ -3609,7 +3594,8 @@ function logTransaction_(site, t) {
     '수량': t.quantity,
     '층': '1층',
     '라인구매번호': t.lineOrderNo || '',
-    '비고': t.note || ''
+    '비고': t.note || '',
+    [OUT_KIND_COLUMN]: t.outKind || ''
   });
   return txId;
 }

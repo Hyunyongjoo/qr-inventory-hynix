@@ -705,7 +705,66 @@ function onOpen() {
     .addItem('출고 자동등록 준비(조건 시트·출고번호 열)', 'setupOutAutomationFromMenu')
     .addItem('출고조건 교체(백업 후)', 'replaceOutConditionsFromMenu')
     .addItem('출고 시작일 이전 행 수동등록 표시', 'markOutManualBeforeStartFromMenu')
+    .addSeparator()
+    .addItem('5단계 시트 반영(보충·출고구분 열, 보류 정리)', 'applyStage5SheetsFromMenu')
     .addToUi();
+}
+
+/**
+ * 하이닉스 5단계(요청 기반 흐름) 시트 반영. 여러 번 실행해도 안전하다.
+ *  1) 사이트별 구매발주및입고 시트 맨 오른쪽에 '보충' 열([출고+보충] 판정 표시, Code.gs REFILL_COLUMN)
+ *  2) 사이트별 출고 시트 맨 오른쪽에 '출고구분' 열(요청출고 / 직접출고, 기존 행은 빈칸)
+ *  3) 재고사용(O,X)이 '보류'인 행(구매보류는 없앰)을 빈칸으로 바꾼다 — 화면에서는 이미 '입고 요청'으로 보인다.
+ * 열은 앱이 처음 그 시트를 쓸 때도 자동으로 붙지만(sheet_), 미리 만들어 두면 시트에서 바로 확인할 수 있다.
+ * 기존 '출고보충' 구매경로 값은 그대로 두고 '직접출고'와 같은 것으로 읽는다(바꾸지 않음).
+ */
+function applyStage5Sheets_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lines = [];
+  const lock = scriptLock_();
+  lock.waitLock(30000);
+  try {
+    SITES.forEach(site => {
+      const po = ss.getSheetByName(poInSheetName_(site));
+      if (po) {
+        ensureColumns_(po, [REFILL_COLUMN]);
+        let held = 0;
+        const heads = headers_(po);
+        const col = heads.indexOf('재고사용(O,X)') + 1;
+        if (col && po.getLastRow() >= 2) {
+          const range = po.getRange(2, col, po.getLastRow() - 1, 1);
+          const vals = range.getValues();
+          vals.forEach((v, i) => {
+            if (String(v[0] || '').trim() === '보류') {
+              po.getRange(i + 2, col).setValue('');
+              held++;
+            }
+          });
+        }
+        lines.push(site + '_구매발주및입고: 보충 열 확인, 보류 → 빈칸 ' + held + '행');
+      } else {
+        lines.push(site + '_구매발주및입고 시트 없음');
+      }
+      const tx = ss.getSheetByName(txSheetName_(site));
+      if (tx) {
+        ensureColumns_(tx, [OUT_KIND_COLUMN]);
+        lines.push(site + '_출고: 출고구분 열 확인');
+      } else {
+        lines.push(site + '_출고 시트 없음');
+      }
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  const msg = '5단계 시트 반영\n\n' + lines.join('\n');
+  Logger.log(msg);
+  return msg;
+}
+
+function applyStage5SheetsFromMenu() {
+  const msg = applyStage5Sheets_();
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { /* 편집기 실행 */ }
+  return msg;
 }
 
 /**

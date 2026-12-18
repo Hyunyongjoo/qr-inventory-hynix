@@ -17,14 +17,12 @@
     '청주': [],
     '용인': []
   };
-  // 구매경로(서버 Code.gs ROUTE_*와 같은 값). 출고보충 = 출고 시 자동으로 만든 구매 행.
-  const ROUTE_REPLENISH = '출고보충';
+  // 구매경로(서버 Code.gs ROUTE_*와 같은 값). 직접출고 = 요청 없이 출고 화면에서 출고할 때 자동으로 만든 구매 행
+  // (5단계 전 '출고보충' — 서버가 직접출고로 바꿔 보낸다). 재고보충 = [구매필요] 판정 때 추가 구매 수량으로 만든 재고용 구매 행.
+  const ROUTE_REPLENISH = '직접출고';
+  const ROUTE_STOCK_REFILL = '재고보충';
   const ROUTE_CLEANING = '세정';
   const ROUTE_REPAIR = '수리';
-  // 구매 후 출고(출고 대기): 출고 화면 [구매요청]/[신규 자재 구매요청], 특이사항 키파운드리 구매. 서버 ROUTE_BUY_THEN_OUT.
-  const ROUTE_BUY_THEN_OUT = '구매후출고';
-  // 출고 대기 경과일이 이 값 이상이면 입고확인 카드에서 눈에 띄는 색으로 표시한다.
-  const WAITING_ALERT_DAYS = 7;
   // 안전재고구매는 하이닉스에서 쓰지 않는다. 코드는 남겨 두고 버튼·필터만 끈다(true로 바꾸면 다시 보인다).
   const SAFETY_STOCK_ENABLED = false;
   // "건별 출고" 모드(출고 방식 선택 화면)를 쓰는 사이트. 삼성용에서는 기흥 전용이었다.
@@ -277,9 +275,7 @@
     $('#bottom-nav').classList.remove('hidden');
     $('#view-login').classList.add('hidden');
     $('#worker-name').textContent = state.user.name + (state.user.role ? ` (${state.user.role})` : '');
-    $('#action-transfer-btn').classList.toggle('hidden', !canManageInbound());
-    $('#action-erp-btn').classList.toggle('hidden', !canUseErp());
-    $('#action-env-collect-btn').classList.toggle('hidden', !canManageInbound());
+    applyRoleMenus_();
 
     const savedSite = localStorage.getItem(SITE_KEY);
     state.site = SITES.includes(savedSite) ? savedSite : null;
@@ -310,10 +306,21 @@
       state.user = user;
       localStorage.setItem(USER_KEY, JSON.stringify(user));
       $('#worker-name').textContent = user.name + (user.role ? ` (${user.role})` : '');
-      $('#action-transfer-btn').classList.toggle('hidden', !canManageInbound());
-      $('#action-erp-btn').classList.toggle('hidden', !canUseErp());
-      $('#action-env-collect-btn').classList.toggle('hidden', !canManageInbound());
+      applyRoleMenus_();
     } catch (_) { /* 저장된 로그인 정보 유지 */ }
+  }
+
+  // 역할별 메뉴 표시(하이닉스 5단계). 라인담당자 등 자재담당자·관리자가 아닌 사용자는 요청만 한다:
+  // 입고(QR·OCR 스캔 입고)·출고·반납·이관·환경안전 취합은 숨긴다(서버도 pin으로 역할을 다시 확인한다).
+  // 구매 진입의 [세정]/[수리]는 renderLineButtons가 숨긴다.
+  function applyRoleMenus_() {
+    const manager = canManageInbound();
+    ['#action-in-btn', '#action-out-btn', '#action-return-btn', '#action-transfer-btn', '#action-env-collect-btn']
+      .forEach((sel) => { const el = $(sel); if (el) el.classList.toggle('hidden', !manager); });
+    $('#action-erp-btn').classList.toggle('hidden', !canUseErp());
+    // 자재 탭은 라인담당자에게 보기 전용([+ 신규 등록] 숨김).
+    const newItemBtn = $('#new-item-btn');
+    if (newItemBtn) newItemBtn.classList.toggle('hidden', !manager);
   }
 
   // ------------------------- 사이트 선택 -------------------------
@@ -358,6 +365,11 @@
   }
 
   function startTransactionFlow(type) {
+    // 숨긴 메뉴를 다른 경로로 열어도(예전 화면 캐시 등) 라인담당자는 입고·출고·반납·이관을 시작하지 않는다.
+    if (type !== 'PURCHASE' && !canManageInbound()) {
+      toast('입고·출고·반납은 자재담당자가 처리합니다. 구매(입고 요청)를 이용하세요.', 'error');
+      return;
+    }
     state.scanType = type;
     if (type === 'PURCHASE') {
       // 구매 종류 선택 화면(라인 선택 화면 자리): [일반 구매] [세정] [수리] [안전용품구매]
@@ -387,15 +399,15 @@
 
   // 구매 종류 선택 화면(view-line을 그대로 쓴다). 라인 버튼 대신 구매 종류 버튼을 이 순서로 보여 준다:
   // [일반 구매] [세정] [수리] [안전용품구매] (+ 안전재고구매: SAFETY_STOCK_ENABLED일 때 관리자/자재담당자만)
+  // 하이닉스 5단계: 라인담당자에게는 [일반 구매](= 입고 요청)와 [안전용품구매]만 보인다(세정·수리는 자재담당자·관리자).
   function renderLineButtons() {
     $('#line-view-title').textContent = '구매 종류를 선택하세요';
     const grid = $('#line-grid');
-    const kinds = [
-      { kind: 'general', label: '일반 구매', zone: '' },
-      { kind: ROUTE_CLEANING, label: '세정', zone: '' },
-      { kind: ROUTE_REPAIR, label: '수리', zone: '' },
-      { kind: 'safetySupply', label: '안전용품구매', zone: SAFETY_SUPPLY_ZONE, cls: ' site-btn-safety' }
-    ];
+    const kinds = [{ kind: 'general', label: '일반 구매', zone: '' }];
+    if (canManageInbound()) {
+      kinds.push({ kind: ROUTE_CLEANING, label: '세정', zone: '' }, { kind: ROUTE_REPAIR, label: '수리', zone: '' });
+    }
+    kinds.push({ kind: 'safetySupply', label: '안전용품구매', zone: SAFETY_SUPPLY_ZONE, cls: ' site-btn-safety' });
     if (SAFETY_STOCK_ENABLED && canManageInbound()) {
       kinds.push({ kind: 'safetyStock', label: '안전재고구매', zone: SAFETY_STOCK_ZONE, cls: ' site-btn-safety' });
     }
@@ -946,11 +958,9 @@
           return;
         }
         state.currentScanItem = Object.assign({}, result.item, {
-          _stock: availableQty, _stockExempt: !!result.stockExempt,
-          _available: result.available == null ? availableQty : Number(result.available),
-          _waiting: Number(result.waitingQty) || 0, _waitingRows: result.waitingRows || []
+          _stock: availableQty, _stockExempt: !!result.stockExempt, _requestRows: result.requestRows || []
         });
-        renderScanResultOut(result.item, availableQty, Number(result.waitingQty) || 0);
+        renderScanResultOut(result.item, availableQty);
         debugSetLookup(`조회 성공: ${result.item.ItemName} (${result.item.ItemID}), 현재고 ${availableQty}`);
         if (DEBUG_QR) toast(`조회 결과: ${result.item.ItemName} (${result.item.ItemID}) 발견`, 'success');
       }
@@ -992,7 +1002,7 @@
     return String(code == null ? '' : code).normalize('NFC').replace(/\s+/g, '').toUpperCase() === '환경안전용품';
   }
 
-  function renderScanResultOut(item, quantity, waiting) {
+  function renderScanResultOut(item, quantity) {
     $('#scan-result-card').classList.remove('hidden');
     $('#scan-item-title').classList.add('hidden');
     $('#scan-item-info-in').classList.remove('hidden');
@@ -1006,7 +1016,7 @@
       ? (item.maxSets == null ? '재고 관리 제외' : `최대 ${Number(item.maxSets).toLocaleString()}세트 출고 가능`)
       : isEnvSafetyCode_(item.ItemID)
         ? '재고 관리 제외(환경안전용품)'
-        : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}${waiting ? ` (대기 ${waiting})` : ''}`;
+        : `${Number(quantity).toLocaleString()}${item.Unit ? ' ' + item.Unit : ''}`;
 
     $('#scan-quantity').value = '';
     $('#scan-quantity').disabled = false;
@@ -1098,9 +1108,7 @@
       setName: item.isSet ? item.setName : '',
       components: item.components || [],
       stock: item._stock,
-      available: item._available,
-      waiting: item._waiting || 0,
-      waitingRows: item._waitingRows || [],
+      requestRows: item._requestRows || [],
       stockExempt: !!item._stockExempt
     };
     // 출고: 담은 목록 전체(같은 자재 여러 줄, 세트 구성 자재 포함)의 합계가 현재고를 넘으면 담지 않는다
@@ -1118,9 +1126,7 @@
     resetScanCard();
   }
 
-  // 출고 담은 목록 검사: 자재별(세트는 구성 자재로 풀어 같은 자재 낱개와 합침) 필요 수량 합계가 출고 한도를 넘는지.
-  // 한도 = 현재고(출고 대기 건이 있으면 그 요청자 출고분까지 포함한 전체). 출고 대기 수량을 일반 출고에 쓰는지는
-  // 출고 버튼을 누를 때 "구매 후 출고 건으로 출고할까요?"에서 정하고, 아니오면 가용 재고(현재고 - 대기)까지만 허용한다.
+  // 출고 담은 목록 검사: 자재별(세트는 구성 자재로 풀어 같은 자재 낱개와 합침) 필요 수량 합계가 현재고를 넘는지.
   // 반환 { overKeys: Set(자재키), messages: [문구], byKey: Map }. 재고 관리 제외 품목은 검사하지 않는다.
   function outItemKey_(code) {
     return String(code == null ? '' : code).replace(/\s+/g, '').toUpperCase();
@@ -1128,19 +1134,19 @@
 
   function outCartNeeds_(entries) {
     const need = new Map();
-    const add = (code, name, qty, stock, waiting, exempt, uid) => {
+    const add = (code, name, qty, stock, exempt, uid) => {
       if (exempt || stock == null) return;
       const key = outItemKey_(code);
-      const cur = need.get(key) || { code, name, qty: 0, stock: Number(stock) || 0, waiting: Number(waiting) || 0, uids: new Set() };
+      const cur = need.get(key) || { code, name, qty: 0, stock: Number(stock) || 0, uids: new Set() };
       cur.qty += qty;
       cur.uids.add(uid);
       need.set(key, cur);
     };
     entries.forEach((c) => {
       if (c.isSet) {
-        (c.components || []).forEach((comp) => add(comp.itemId, comp.itemName, comp.perSet * c.quantity, comp.stock, comp.waiting, comp.stockExempt, c.uid));
+        (c.components || []).forEach((comp) => add(comp.itemId, comp.itemName, comp.perSet * c.quantity, comp.stock, comp.stockExempt, c.uid));
       } else {
-        add(c.itemId, c.itemName, c.quantity, c.stock, c.waiting, c.stockExempt || isEnvSafetyCode_(c.itemId), c.uid);
+        add(c.itemId, c.itemName, c.quantity, c.stock, c.stockExempt || isEnvSafetyCode_(c.itemId), c.uid);
       }
     });
     return need;
@@ -1153,19 +1159,24 @@
     need.forEach((n, key) => {
       if (n.qty <= n.stock) return;
       overKeys.add(key);
-      messages.push(`${n.name || n.code}: 현재고 ${n.stock}${n.waiting ? ` (대기 ${n.waiting})` : ''}, 담은 합계 ${n.qty} - 재고 초과`);
+      messages.push(`${n.name || n.code}: 현재고 ${n.stock}, 담은 합계 ${n.qty} - 재고 초과`);
     });
     return { overKeys, messages, need };
   }
 
-  // 현재고 표시: "현재고 5 (대기 2)"
+  // 현재고 표시: "현재고 5". 5단계에서 예약 재고(출고 대기)는 없앴다 — 현재고만 보여 준다.
   function outStockText_(m) {
     if (m.stockExempt) return '재고 관리 제외';
     const st = Number(m.stock) || 0;
-    const w = Number(m.waiting) || 0;
-    const avail = m.available == null ? st : Number(m.available);
-    if (avail <= 0) return w ? `가용 0 · 현재고 ${st.toLocaleString()} (대기 ${w})` : '재고 없음';
-    return `현재고 ${st.toLocaleString()}${w ? ` (대기 ${w})` : ''}`;
+    return st > 0 ? `현재고 ${st.toLocaleString()}` : '재고 없음';
+  }
+
+  // 아직 출고하지 않은 요청 행 표시: "요청 2건(홍길동 3개 …)".
+  function outRequestText_(m) {
+    const rows = (m && m.requestRows) || [];
+    if (!rows.length) return '';
+    const first = rows[0];
+    return `요청 ${rows.length}건 (${first.requester || '-'} ${Number(first.qty).toLocaleString()}개${rows.length > 1 ? ' 외' : ''})`;
   }
 
   // ---- 출고 화면 탭: [자재 검색](기본) / [QR 스캔] ----
@@ -1183,7 +1194,7 @@
     }
   }
 
-  // 출고 화면 자재 검색 목록(사용자재 기준, 세트 포함). 체크해서 [선택 자재 담기]. 가용 재고 0이면 [구매요청].
+  // 출고 화면 자재 검색 목록(사용자재 기준, 세트 포함). 체크해서 [선택 자재 담기]. 재고 0이면 선택 불가.
   async function searchOutMaterials() {
     const q = $('#out-search-input').value.trim();
     const specQ = $('#out-spec-search-input').value.trim();
@@ -1211,17 +1222,13 @@
 
   function outRowAvailable_(m) {
     if (m.isSet) return !m.error && (m.maxSets == null || m.maxSets > 0);
-    return m.stockExempt || (m.available == null ? Number(m.stock) > 0 : Number(m.available) > 0);
+    return m.stockExempt || Number(m.stock) > 0;
   }
 
   function renderOutSearchList(rows) {
     const resultsEl = $('#out-search-results');
     if (!rows.length) {
-      resultsEl.innerHTML = `
-        <div class="empty-state">검색 결과가 없습니다.
-          <div><button type="button" class="btn btn-secondary btn-small" id="out-new-item-btn">신규 자재 구매요청</button></div>
-        </div>`;
-      $('#out-new-item-btn').addEventListener('click', openNewItemPurchaseModal);
+      resultsEl.innerHTML = `<div class="empty-state">검색 결과가 없습니다.</div>`;
       renderOutBulkUI();
       return;
     }
@@ -1236,7 +1243,7 @@
       }
       const shortage = m.isSet && !m.error && m.shortage && m.shortage.length
         ? `<span class="cart-error-msg">부족: ${escapeHtml(m.shortage.join(', '))}</span>` : '';
-      const canBuy = !ok && !m.error && !m.stockExempt;
+      const reqText = m.isSet ? '' : outRequestText_(m);
       return `
         <div class="item-row out-search-row${ok ? '' : ' is-unavailable'}" data-idx="${i}">
           <label class="item-checkbox-wrap">
@@ -1246,11 +1253,9 @@
             <span class="primary">${escapeHtml(m.itemName)}</span>
             <span class="secondary">${m.isSet ? '세트' : escapeHtml(m.itemId)}${m.bqms ? ' · ' + escapeHtml(m.bqms) : ''}${m.spec ? ' · ' + escapeHtml(m.spec) : ''}</span>
             ${shortage}
+            ${reqText ? `<span class="secondary out-request-hint">${escapeHtml(reqText)}</span>` : ''}
           </div>
-          ${canBuy
-            ? `<div class="out-row-side"><span class="po-status-tag po-status-none">${stockText}</span>
-                 <button type="button" class="btn btn-small btn-secondary out-buy-btn" data-idx="${i}">구매요청</button></div>`
-            : `<span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>`}
+          <span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>
         </div>
       `;
     }).join('');
@@ -1270,17 +1275,11 @@
         if (!outRowAvailable_(m)) {
           toast(m.isSet && m.shortage && m.shortage.length
             ? `재고 부족으로 세트를 출고할 수 없습니다: ${m.shortage.join(', ')}`
-            : `${m.itemName}: 출고할 수 있는 재고가 없습니다. [구매요청]을 누르세요.`, 'error');
+            : `${m.itemName}: 출고할 수 있는 재고가 없습니다.`, 'error');
           return;
         }
         const cb = resultsEl.querySelector(`.out-item-checkbox[data-idx="${i}"]`);
         if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); }
-      });
-    });
-    $$('.out-buy-btn', resultsEl).forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openBuyThenOutModal(rows[Number(btn.dataset.idx)]);
       });
     });
     renderOutBulkUI();
@@ -1321,9 +1320,7 @@
       itemId: m.itemId, itemName: m.itemName, spec: m.spec, unit: m.unit || '', quantity, zone: '',
       isSet: false, setName: '', components: [],
       stock: m.stockExempt ? null : Number(m.stock) || 0,
-      available: m.stockExempt ? null : (m.available == null ? Number(m.stock) || 0 : Number(m.available)),
-      waiting: Number(m.waiting) || 0,
-      waitingRows: m.waitingRows || [],
+      requestRows: m.requestRows || [],
       stockExempt: !!m.stockExempt
     };
   }
@@ -1411,102 +1408,6 @@
     }
   }
 
-  // ---- 구매 후 출고 요청(재고 없음) ----
-  // 단품: 입력 수량 그대로 구매후출고 행. 세트: 지금 출고하려는 세트 수 기준으로 가용 재고가 모자란 구성 자재만(서버 계산).
-  function openBuyThenOutModal(m) {
-    const html = `
-      <div class="modal-sheet">
-        <h3>구매요청 (구매 후 출고)</h3>
-        <p class="muted">${escapeHtml(m.itemName)}${m.isSet ? '' : ' (' + escapeHtml(m.itemId) + ')'}${m.isSet ? '' : ' · ' + escapeHtml(outStockText_(m))}</p>
-        <p class="muted">${m.isSet
-          ? '출고하려는 세트 수를 입력하세요. 가용 재고가 모자란 구성 자재만 구매요청됩니다.'
-          : '재고가 없어 구매요청합니다. 입고되면 일반 재고로 쓰지 않고 요청자에게 곧바로 출고됩니다.'}</p>
-        <label class="field-label">${m.isSet ? '출고할 세트 수' : '수량'}</label>
-        <input type="number" id="bto-qty" class="input" min="1" step="1" inputmode="numeric" placeholder="수량" />
-        <label class="field-label">필요일자 (선택)</label>
-        <input type="date" id="bto-date" class="input" />
-        <label class="field-label">특이사항 (선택)</label>
-        <input type="text" id="bto-note" class="input" placeholder="예: 무상, 키파운드리, M14" value="${escapeHtml(($('#out-note-input') || {}).value || '')}" />
-        <p class="muted">특이사항에 '무상'이 있으면 무상으로 구매하고, 입고 후 출고할 때도 무상으로 출고됩니다.</p>
-        <div class="modal-actions">
-          <button class="btn btn-secondary" id="bto-cancel">취소</button>
-          <button class="btn btn-primary" id="bto-confirm">구매요청</button>
-        </div>
-      </div>
-    `;
-    openModal(html);
-    $('#bto-cancel').addEventListener('click', closeModal);
-    $('#bto-confirm').addEventListener('click', () => {
-      const qty = Number($('#bto-qty').value);
-      if (!qty || qty <= 0 || !Number.isInteger(qty)) { toast('수량을 입력하세요.', 'error'); return; }
-      const item = m.isSet
-        ? { itemName: m.setName || m.itemName, quantity: qty }
-        : { itemId: m.itemId, bqms: m.bqms, itemName: m.itemName, spec: m.spec, quantity: qty };
-      submitBuyThenOut_([item], $('#bto-date').value, $('#bto-note').value.trim(), $('#bto-confirm'));
-    });
-  }
-
-  // 검색 결과가 없을 때 [신규 자재 구매요청]: 품명·규격·수량(필수), 메모(선택). 서버가 임시 자재코드(NEW-…)로 Items에 ★신규 등록.
-  function openNewItemPurchaseModal() {
-    const html = `
-      <div class="modal-sheet">
-        <h3>신규 자재 구매요청 (구매 후 출고)</h3>
-        <p class="muted">자재코드를 모르는 자재입니다. 임시 자재코드로 등록되고, 자재담당자가 실제 자재코드로 바꾼 뒤 청구서를 등록합니다.</p>
-        <label class="field-label">품명 *</label>
-        <input type="text" id="new-item-name" class="input" value="${escapeHtml($('#out-search-input').value.trim())}" />
-        <label class="field-label">규격 *</label>
-        <input type="text" id="new-item-spec" class="input" value="${escapeHtml($('#out-spec-search-input').value.trim())}" />
-        <label class="field-label">수량 *</label>
-        <input type="number" id="new-item-qty" class="input" min="1" step="1" inputmode="numeric" />
-        <label class="field-label">메모 (선택)</label>
-        <input type="text" id="new-item-memo" class="input" placeholder="제조사, 사진 위치 등" />
-        <label class="field-label">필요일자 (선택)</label>
-        <input type="date" id="new-item-date" class="input" />
-        <label class="field-label">특이사항 (선택)</label>
-        <input type="text" id="new-item-note" class="input" placeholder="예: 무상, 키파운드리" value="${escapeHtml(($('#out-note-input') || {}).value || '')}" />
-        <div class="modal-actions">
-          <button class="btn btn-secondary" id="new-item-cancel">취소</button>
-          <button class="btn btn-primary" id="new-item-confirm">구매요청</button>
-        </div>
-      </div>
-    `;
-    openModal(html);
-    $('#new-item-cancel').addEventListener('click', closeModal);
-    $('#new-item-confirm').addEventListener('click', () => {
-      const itemName = $('#new-item-name').value.trim();
-      const spec = $('#new-item-spec').value.trim();
-      const qty = Number($('#new-item-qty').value);
-      if (!itemName || !spec) { toast('품명과 규격을 입력하세요.', 'error'); return; }
-      if (!qty || qty <= 0 || !Number.isInteger(qty)) { toast('수량을 입력하세요.', 'error'); return; }
-      submitBuyThenOut_([{ newItem: true, itemName, spec, quantity: qty, memo: $('#new-item-memo').value.trim() }],
-        $('#new-item-date').value, $('#new-item-note').value.trim(), $('#new-item-confirm'));
-    });
-  }
-
-  async function submitBuyThenOut_(items, requiredDate, note1, btn) {
-    if (btn) btn.disabled = true;
-    try {
-      const result = await Api.postWithQueue('submitPurchase', {
-        site: state.site, zone: '', purchaseKind: ROUTE_BUY_THEN_OUT, pin: state.user.pin,
-        requiredDate, note1, note2: '', items
-      });
-      closeModal();
-      if (result.queued) {
-        toast('오프라인 상태입니다. 온라인 복귀 시 자동으로 구매요청됩니다.', '');
-      } else {
-        const d = result.data || {};
-        const list = (d.items || []).map((x) => `${x.itemName || x.itemId} ${x.qty}개`).join(', ');
-        toast(`구매요청(구매 후 출고) 등록: ${list || (d.count || 0) + '건'}. 입고되면 입고확인 화면에 '출고 대기'로 표시됩니다.` +
-          (d.free ? ' 특이사항 무상: 출고도 무상으로 등록됩니다.' : '') +
-          (d.collected ? ` 환경안전 자재 ${d.collected}건은 취합대기로 저장했습니다.` : ''), 'success');
-      }
-      updateOfflineBadge();
-    } catch (err) {
-      toast(err.message || '구매요청 처리 중 오류가 발생했습니다.', 'error');
-      if (btn) btn.disabled = false;
-    }
-  }
-
   // 자재 정보 화면만 초기화하고 다음 스캔 대기 상태로 복귀 (담은 목록에는 추가하지 않음)
   function resetScanCard() {
     state.currentScanItem = null;
@@ -1565,9 +1466,11 @@
         overMsg = c.isSet
           ? '구성 자재 재고 초과: ' + (c.components || []).filter((comp) => check.overKeys.has(outItemKey_(comp.itemId)))
             .map((comp) => `${comp.itemName || comp.itemId} 현재고 ${comp.stock}`).join(', ')
-          : `재고 초과: 현재고 ${c.stock}${c.waiting ? ` (대기 ${c.waiting})` : ''}`;
+          : `재고 초과: 현재고 ${c.stock}`;
       }
-      const sub = c.isSet ? '세트' : `${escapeHtml(c.itemId)}${c.stockExempt ? ' · 재고 관리 제외' : ` · ${escapeHtml(outStockText_(c))}`}`;
+      const reqText = c.isSet ? '' : outRequestText_(c);
+      const sub = (c.isSet ? '세트' : `${escapeHtml(c.itemId)}${c.stockExempt ? ' · 재고 관리 제외' : ` · ${escapeHtml(outStockText_(c))}`}`) +
+        (reqText ? ` · ${escapeHtml(reqText)}` : '');
       return `
         <div class="cart-row purchase-cart-row${c.error || over ? ' cart-row-error' : ''}" data-uid="${c.uid}">
           <div class="row-main">
@@ -1651,22 +1554,19 @@
         renderCart();
         return;
       }
-      // 출고 대기(구매후출고) 건이 있는 자재: 그 건으로 출고할지 묻는다. 아니오면 가용 재고까지만 일반 출고.
+      // 하이닉스 5단계 안전장치: 같은 자재에 아직 출고하지 않은 요청 행이 있으면(가장 오래된 요청) 그 건으로 출고할지 묻는다.
+      // 확인 = 그 요청 행에 연결된 요청출고(보충 행 생성 없음, 판정 전 요청이면 [출고+보충]으로 판정)
+      // 취소 = 직접출고(출고 수량만큼 직접출고 구매 행 생성). 세트는 묻지 않는다(세트 출고 동작은 그대로).
       for (const c of state.cart) {
-        c.useWaiting = false;
-        const waits = c.isSet
-          ? (c.components || []).flatMap((comp) => (comp.waitingRows || []).map((w) => Object.assign({ name: comp.itemName }, w)))
-          : (c.waitingRows || []).map((w) => Object.assign({ name: c.itemName }, w));
-        if (!waits.length) continue;
-        const desc = waits.map((w) => `${c.isSet ? w.name + ' ' : ''}요청자 ${w.requester || '-'}, ${w.qty}개${w.keyFoundry ? ' (KEY-FOUNDRY)' : ''}`).join(' / ');
-        c.useWaiting = confirm(`${c.itemName}\n구매 후 출고 건(${desc})으로 출고할까요?\n\n확인 = 구매 후 출고 건으로 출고\n취소 = 일반 재고에서 출고`);
-        if (!c.useWaiting) {
-          const shortComp = c.isSet
-            ? (c.components || []).filter((comp) => !comp.stockExempt && comp.available != null && comp.perSet * c.quantity > comp.available)
-            : (!c.stockExempt && c.available != null && c.quantity > c.available ? [c] : []);
-          if (shortComp.length) {
-            c.error = '일반 재고 출고는 가용 재고까지만 가능합니다: ' +
-              shortComp.map((x) => `${x.itemName || x.itemId} 가용 ${x.available}`).join(', ');
+        if (c.requestRowIndex === undefined) {
+          c.requestRowIndex = 0;
+          const req = !c.isSet && (c.requestRows || [])[0];
+          if (req) {
+            const more = c.requestRows.length > 1 ? `\n(다른 요청 ${c.requestRows.length - 1}건은 그대로 남습니다)` : '';
+            const over = Number(c.quantity) > Number(req.qty) ? `\n요청 수량을 넘는 ${Number(c.quantity) - Number(req.qty)}개는 직접출고됩니다.` : '';
+            if (confirm(`${c.itemName}\n${req.requester || '-'}님 요청(${req.qty}개) 건으로 출고할까요?${req.keyFoundry ? ' (KEY-FOUNDRY)' : ''}${over}${more}\n\n확인 = 요청 건으로 출고\n취소 = 직접출고`)) {
+              c.requestRowIndex = req.rowIndex;
+            }
           }
         }
       }
@@ -1696,7 +1596,7 @@
         }
         if (isOut) {
           payload.note = outNote;
-          payload.useWaiting = !!c.useWaiting;
+          if (c.requestRowIndex) payload.requestRowIndex = c.requestRowIndex;
         }
 
         const result = await Api.postWithQueue(action, payload);
@@ -1709,10 +1609,11 @@
             if (breakdown) toast(breakdown, 'success');
           }
           if (state.scanType === 'OUT' && result.data && result.data.replenishError) {
-            toast(`${c.itemName}: 출고는 완료됐지만 출고보충 구매 등록 실패 - 관리자에게 알려주세요`, 'error');
+            toast(`${c.itemName}: 출고는 완료됐지만 직접출고 구매 등록 실패 - 관리자에게 알려주세요`, 'error');
           }
           if (isOut && result.data && result.data.linkedQty) {
-            toast(`${c.itemName}: 구매 후 출고 건으로 ${result.data.linkedQty}개 출고(보충 구매 없음)`, 'success');
+            toast(`${c.itemName}: ${result.data.requester || ''}님 요청 건으로 ${result.data.linkedQty}개 출고` +
+              (result.data.judgedRefill ? ' (출고+보충으로 판정)' : ''), 'success');
           }
         }
         finishedUids.push(c.uid);
@@ -1730,7 +1631,7 @@
     state.cart = state.cart.filter((c) => !finishedUids.includes(c.uid));
     if (isOut && !state.cart.length) $('#out-note-input').value = '';
     renderCart();
-    // 재고가 바뀌었으므로 검색 목록(현재고·대기 표시)을 새로 읽는다.
+    // 재고가 바뀌었으므로 검색 목록(현재고·요청 표시)을 새로 읽는다.
     if (isOut && successCount && ($('#out-search-input').value.trim() || $('#out-spec-search-input').value.trim())) searchOutMaterials();
 
     const typeLabel = state.scanType === 'IN' ? '입고' : '출고';
@@ -2244,7 +2145,7 @@
           ? `구매요청 ${state.purchaseCart.length}건이 등록되었습니다. 환경안전 취합대기 ${collected}건은 자재담당자가 모아서 한 번에 구매합니다.`
           : `구매요청 ${state.purchaseCart.length}건이 등록되었습니다.`, 'success');
         if (result.data && result.data.keyFoundry) {
-          toast('키파운드리 건이라 구매 후 출고로 등록했습니다. 입고되면 입고확인 화면에 출고 대기로 표시됩니다.', '');
+          toast('키파운드리 건으로 표시했습니다. 출고할 때 KEY-FOUNDRY로 따로 출고 등록됩니다.', '');
         }
       }
       state.purchaseCart = [];
@@ -3544,7 +3445,8 @@
         itemName,
         spec: $('#ni-spec').value.trim(),
         unit: $('#ni-unit').value.trim(),
-        category: $('#ni-category').value.trim()
+        category: $('#ni-category').value.trim(),
+        pin: state.user.pin
       };
       try {
         const { itemId } = await Api.post('addItem', payload);
@@ -3607,25 +3509,45 @@
   // ------------------------- 입고확인 -------------------------
 
   // 상단 건수 표시 순서 + 각 상태의 배지/타일 색상 접미사(css의 po-status-*, summary-* 클래스와 대응).
-  const INBOUND_STATUS_KEYS = ['재고확인중', '취합대기', '구매대기', '구매보류', '구매완료', '부분입고', '입고완료', '재고사용', '부분출고', '출고완료'];
+  // 하이닉스 5단계: 구매보류는 없앴다. 키는 서버(Code.gs computeInboundStatus_)의 내부 값이고,
+  // 화면·다운로드에는 INBOUND_STATUS_LABELS의 이름으로 보인다('재고확인중' → '입고 요청', '재고사용' → '출고 가능').
+  const INBOUND_STATUS_KEYS = ['재고확인중', '취합대기', '재고사용', '부분출고', '구매대기', '구매완료', '부분입고', '입고완료', '출고완료', '보충안함'];
+  const INBOUND_STATUS_LABELS = {
+    '재고확인중': '입고 요청',
+    '재고사용': '출고 가능',
+    '보충안함': '보충 안 함'
+  };
   const INBOUND_STATUS_SUFFIX = {
     '재고확인중': 'checking',
     '취합대기': 'collect',
     '구매대기': 'waiting',
-    '구매보류': 'hold',
     '구매완료': 'applied',
     '부분입고': 'partial',
     '입고완료': 'done',
     '재고사용': 'stock',
     '부분출고': 'partial-out',
     '출고완료': 'shipped',
+    '보충안함': 'hold',
     '취소': 'cancelled'
   };
-  // updateStockUsage 버튼(재고사용/구매필요/구매보류)의 표시 라벨과 낙관적 업데이트에 쓸 매핑.
-  const INBOUND_STOCK_ACTION_LABELS = { O: '재고사용', X: '구매필요', '보류': '구매보류' };
-  // 구매요청번호가 등록되어(구매완료 계열) 이후로 넘어간 상태에서는 재고사용/구매필요/구매보류
-  // 3개 버튼을 모두 잠근다 — 서버(updateStockUsage_)도 같은 목록으로 한 번 더 검증한다.
+  // 상태 내부 값 → 화면 표시 이름.
+  function statusLabel_(status) {
+    return INBOUND_STATUS_LABELS[status] || status || '';
+  }
+  // 카드 배지 문구: [출고+보충] 행은 "출고 가능 · 구매대기"처럼 출고 단계와 구매 단계를 함께,
+  // 직접출고·재고보충 행의 구매 안 함(O)은 '보충 안 함'.
+  function inboundStatusText_(r) {
+    if (r.refill && r.status !== '취소') return `${statusLabel_(r.outStatus || '재고사용')} · ${statusLabel_(r.status)}`;
+    if (r.category === '보충안함') return statusLabel_('보충안함');
+    return statusLabel_(r.status);
+  }
+  // 판정 버튼(updateStockUsage value) 표시 이름. REFILL = 출고+보충(재고사용 X + 보충 Y).
+  const INBOUND_STOCK_ACTION_LABELS = { REFILL: '출고+보충', O: '출고만', X: '구매필요' };
+  // 구매요청번호가 등록되어(구매완료 계열) 이후로 넘어간 상태에서는 판정 버튼을 모두 잠근다 —
+  // 서버(updateStockUsage_)도 같은 목록으로 한 번 더 검증한다. 출고가 시작된 건(출고수량 > 0)도 잠근다.
   const STOCK_USAGE_LOCKED_STATUSES = ['구매완료', '부분입고', '입고완료', '부분출고', '출고완료'];
+  // ERP 청구서가 등록된(대기/등록중/완료) 행은 판정을 바꾸지 않는다(서버 ERP_LOCKED_STATUSES).
+  const ERP_LOCKED_STATUSES_VIEW = ['대기', '등록중', '완료'];
 
   function canManageInbound() {
     return !!(state.user && (state.user.role === '자재담당자' || state.user.role === '관리자' || state.user.role === '자재관리자'));
@@ -3660,11 +3582,11 @@
   }
 
   // 출고 가능 수량(누적 상한 - 누적출고수량). 서버 값이 없으면(구버전 응답) 같은 규칙으로 계산한다:
-  // 재고사용(O) 건은 요청수량, 그 외는 누적입고수량이 상한이다.
+  // 출고 가능(O)·출고+보충 건은 요청수량, 그 외는 누적입고수량이 상한이다.
   function shipLimitOf_(r) {
     if (r.shipLimitQty != null) return Number(r.shipLimitQty) || 0;
     const requested = Number(r.requestedQty) || 0;
-    if (String(r.stockUse || '').trim().toUpperCase() === 'O') return requested;
+    if (String(r.stockUse || '').trim().toUpperCase() === 'O' || r.refill) return requested;
     return Math.max(0, Math.min(Number(r.cumulativeQty) || 0, requested));
   }
 
@@ -3736,12 +3658,12 @@
   // 안전용품 옵션은 모든 역할에게(라인담당자도 안전용품구매를 하므로), 안전재고 옵션은
   // 관리자/자재담당자에게만 보인다 — 전체 라인(빈 값) 선택 시에는 서버가 라인으로 필터링하지
   // 않으므로 권한과 무관하게 안전재고/안전용품 건이 이미 포함되어 있다.
-  // 하이닉스: 라인 대신 '구분'(구매경로) 필터 — 출고보충/세정/수리/안전용품(+안전재고: 켜 둔 경우만).
+  // 하이닉스: 라인 대신 '구분'(구매경로) 필터 — 직접출고/재고보충/세정/수리/안전용품(+안전재고: 켜 둔 경우만).
   function populateInboundZoneOptions() {
     const sel = $('#inbound-zone-select');
     if (!sel) return;
     const zones = (ZONES[state.site] || []).slice();
-    zones.push(ROUTE_BUY_THEN_OUT, ROUTE_REPLENISH, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
+    zones.push(ROUTE_REPLENISH, ROUTE_STOCK_REFILL, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
     if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
     const current = sel.value;
     sel.innerHTML = `<option value="">전체</option>` +
@@ -3858,7 +3780,7 @@
       const active = state.inboundFilter === key ? ' is-active' : '';
       return `
         <button type="button" class="inbound-summary-item summary-${suffix}${active}" data-status="${escapeHtml(key)}">
-          <span class="label">${escapeHtml(key)}</span><span class="value">${counts[key]}건</span>
+          <span class="label">${escapeHtml(statusLabel_(key))}</span><span class="value">${counts[key]}건</span>
         </button>
       `;
     }).join('');
@@ -3939,7 +3861,7 @@
     }
 
     const bannerText = filterLabel
-      ? `${filterLabel} <strong>${escapeHtml(filterValue)}</strong>${state.inboundFilter ? ` · <strong>${escapeHtml(state.inboundFilter)}</strong>` : ''} 건만 표시 중`
+      ? `${filterLabel} <strong>${escapeHtml(filterValue)}</strong>${state.inboundFilter ? ` · <strong>${escapeHtml(statusLabel_(state.inboundFilter))}</strong>` : ''} 건만 표시 중`
       : '';
     const filterBannerHtml = filterLabel ? `
       <div class="inbound-line-filter-banner">
@@ -4039,60 +3961,14 @@
     $$('.inbound-cancel-btn', container).forEach((btn) => btn.addEventListener('click', onInboundCancelClick));
     $$('.inbound-edit-btn', container).forEach((btn) => btn.addEventListener('click', onInboundEditClick));
     $$('.inbound-qty-edit-btn', container).forEach((btn) => btn.addEventListener('click', onInboundQtyEditClick));
-    $$('.inbound-convert-btn', container).forEach((btn) => btn.addEventListener('click', onInboundConvertClick));
   }
 
-  // [재고 전환](자재담당자·관리자): 구매후출고 건의 남은 대기 수량을 일반 재고로 돌린다(확인 창 + 사유 입력).
-  function onInboundConvertClick(e) {
-    const rowIndex = Number(e.currentTarget.dataset.rowIndex);
-    const row = state.inboundRows.find((r) => r.rowIndex === rowIndex);
-    if (!row) return;
-    const html = `
-      <div class="modal-sheet">
-        <h3>재고 전환</h3>
-        <p class="muted">${escapeHtml(row.itemName)} (${escapeHtml(row.itemId)}) · 요청 ${escapeHtml(row.requester || '-')}</p>
-        <p>이 구매후출고 건을 더 이상 그 요청자에게 출고하지 않고, ${row.waitingQty > 0 ? `출고 대기 ${Number(row.waitingQty).toLocaleString()}개를` : '앞으로 입고되는 수량을'} 일반 재고로 돌립니다.
-          전환 뒤에는 일반 재고처럼 출고되고 출고보충도 정상 생성됩니다.</p>
-        <label class="field-label">사유 (선택)</label>
-        <input type="text" id="convert-reason" class="input" placeholder="예: 고객사 취소" />
-        <div class="modal-actions">
-          <button class="btn btn-secondary" id="convert-cancel">취소</button>
-          <button class="btn btn-primary" id="convert-confirm">재고 전환</button>
-        </div>
-      </div>
-    `;
-    openModal(html);
-    $('#convert-cancel').addEventListener('click', closeModal);
-    const confirmBtn = $('#convert-confirm');
-    confirmBtn.addEventListener('click', async () => {
-      confirmBtn.disabled = true;
-      try {
-        const updated = await Api.post('convertToStock', {
-          site: state.site, rowIndex, reason: $('#convert-reason').value.trim(), pin: state.user.pin, requestId: Api.newRequestId()
-        });
-        closeModal();
-        updateInboundRowInPlace(updated);
-        toast('재고 전환되었습니다.' + (updated.releasedQty ? ` (${updated.releasedQty}개 일반 재고로)` : ''), 'success');
-      } catch (err) {
-        toast(err.message || '재고 전환 중 오류가 발생했습니다.', 'error');
-        confirmBtn.disabled = false;
-      }
-    });
-  }
-
-  // 구매후출고 카드 상단 표시: 출고 대기 N개 · 요청자 · N일째(7일 이상 강조) / KEY-FOUNDRY / 재고 전환됨.
-  function buyThenOutBadgesHtml_(r) {
-    if (!r.buyThenOut && !r.keyFoundry) return '';
+  // 카드 상단 표시: KEY-FOUNDRY / 재고 전환됨(3단계 데이터) / [출고+보충] 안내.
+  function inboundTagsHtml_(r) {
     const parts = [];
-    if (r.converted) {
-      parts.push(`<span class="bto-tag bto-converted">재고 전환됨${r.convertInfo ? ' · ' + escapeHtml(r.convertInfo) : ''}</span>`);
-    } else if (r.waitingQty > 0) {
-      const days = r.waitingDays == null ? null : Number(r.waitingDays);
-      const alert = days != null && days >= WAITING_ALERT_DAYS;
-      parts.push(`<span class="bto-tag bto-waiting${alert ? ' bto-alert' : ''}">출고 대기 ${Number(r.waitingQty).toLocaleString()}개 · 요청 ${escapeHtml(r.requester || '-')}${days != null ? ` · 출고 대기 ${days}일째` : ''}</span>`);
-    } else if (r.buyThenOut && !r.outboundDone) {
-      parts.push(`<span class="bto-tag">구매 후 출고 · 요청 ${escapeHtml(r.requester || '-')}</span>`);
-    }
+    if (r.refill && r.status !== '취소') parts.push('<span class="bto-tag">출고+보충 · 입고분은 재고로</span>');
+    if (r.stockRefill) parts.push('<span class="bto-tag">재고보충 · 출고 대상 아님</span>');
+    if (r.converted) parts.push(`<span class="bto-tag bto-converted">재고 전환됨${r.convertInfo ? ' · ' + escapeHtml(r.convertInfo) : ''}</span>`);
     if (r.keyFoundry) parts.push('<span class="bto-tag bto-kf">KEY-FOUNDRY</span>');
     return parts.length ? `<div class="bto-tags">${parts.join('')}</div>` : '';
   }
@@ -4101,11 +3977,10 @@
     return 'po-status-' + (INBOUND_STATUS_SUFFIX[status] || 'none');
   }
 
-  // 라인담당자/작업자: 본인이 신청했고 아직 재고확인중 상태인 건만 취소할 수 있다.
-  // (재고사용/구매필요(구매대기)/구매완료로 넘어간 건은 이미 절차가 진행된 것으로 보고 취소를 막는다.)
-  // 관리자/자재담당자: 재고확인중/재고사용/구매필요(구매대기) 건까지는 취소할 수 있고,
-  // 구매완료(부분입고/입고완료 포함)·출고완료로 넘어간 건은 취소할 수 없다.
+  // 라인담당자/작업자: 본인이 신청했고 아직 입고 요청(판정 전)·취합대기 상태인 건만 취소할 수 있다.
+  // 관리자/자재담당자: 입고 요청/취합대기/구매대기/출고 가능 건까지 취소할 수 있고, 구매완료 이후·출고가 시작된 건은 취소할 수 없다.
   function canCancelInbound(r) {
+    if ((Number(r.shippedQty) || 0) > 0) return false;
     if (canManageInbound()) {
       return r.status === '재고확인중' || r.status === ENV_COLLECT_WAITING || r.status === '구매대기' || r.status === '재고사용';
     }
@@ -4113,73 +3988,90 @@
     return isOwner && (r.status === '재고확인중' || r.status === ENV_COLLECT_WAITING);
   }
 
-  // "수량 변경" 버튼: 아직 구매요청번호가 등록되지 않은(재고확인중/구매대기) 요청에만 표시하고,
-  // 신청자 본인 또는 자재담당자/관리자에게만 보여준다.
+  // "수량 변경" 버튼: 아직 구매요청번호가 등록되지 않은(입고 요청/구매대기/취합대기) 요청에만 표시하고,
+  // 신청자 본인 또는 자재담당자/관리자에게만 보여준다. 출고가 시작된 건(출고+보충)은 바꾸지 않는다.
   function canEditRequestedQty(r) {
     if (r.status !== '재고확인중' && r.status !== '구매대기' && r.status !== ENV_COLLECT_WAITING) return false;
+    if ((Number(r.shippedQty) || 0) > 0) return false;
     const isOwner = !!(state.user && r.requester && String(state.user.name).trim() === String(r.requester).trim());
     return isOwner || canManageInbound();
   }
 
+  // 입고확인 카드의 "수정" 대상: 'inbound'(입고수량) / 'outbound'(출고수량) / ''(수정 없음).
+  // 일반 건은 상태로 정하고(입고완료 → 입고, 부분출고·출고완료 → 출고), [출고+보충] 건은 출고와 입고가 따로라
+  // 오늘 한 쪽(출고 우선)을 고른다.
+  function inboundEditTarget_(r) {
+    if (r.refill) {
+      if ((Number(r.shippedQty) || 0) > 0 && isTodayDateStr_(r.lastOutboundDate)) return 'outbound';
+      if (r.status === '입고완료' && isTodayDateStr_(r.lastInboundDate)) return 'inbound';
+      if ((Number(r.shippedQty) || 0) > 0) return 'outbound';
+      return r.status === '입고완료' ? 'inbound' : '';
+    }
+    if (r.status === '입고완료') return 'inbound';
+    if (r.status === '부분출고' || r.status === '출고완료') return 'outbound';
+    return '';
+  }
+
   function renderInboundCard(r) {
-    const stockUseTrim = String(r.stockUse || '').trim();
-    const stockUseUpper = stockUseTrim.toUpperCase();
+    const stockUseUpper = String(r.stockUse || '').trim().toUpperCase();
     const isStockUsed = stockUseUpper === 'O';
-    const isPurchaseNeeded = stockUseUpper === 'X';
-    const isOnHold = stockUseTrim === '보류';
-    // 안전재고 건: 라인 컬럼값이 "안전재고"인 요청. 재고사용/구매필요/구매보류/출고 버튼은 비활성화하고
-    // 입고/수량변경/취소 버튼은 활성화한다(수량변경·취소는 안전재고 건이 구매대기 상태를 유지하므로
-    // 기존 조건으로도 이미 열려 있다).
+    const isRefill = !!r.refill;
+    const isPurchaseNeeded = stockUseUpper === 'X' && !isRefill;
+    // 안전재고 건: 판정/출고 버튼은 비활성화하고 입고/수량변경/취소 버튼은 활성화한다.
     const isSafetyStock = r.route === SAFETY_STOCK_ZONE || String(r.zone || '').trim() === SAFETY_STOCK_ZONE;
-    // 출고보충 건(출고 시 자동 등록): 이미 출고된 수량을 채우는 구매라 [출고] 버튼은 쓰지 않는다.
+    // 직접출고(예전 출고보충)·재고보충 건: 재고를 채우는 구매라 [출고] 버튼은 쓰지 않는다.
     const isReplenish = !!r.replenish;
+    const isStockRefill = !!r.stockRefill;
+    const shipped = Number(r.shippedQty) || 0;
     // 입고 버튼은 구매완료(구매요청번호 등록) 상태 중 구매완료/부분입고일 때만 활성화한다.
-    // 재고확인중/구매대기/구매보류/재고사용/입고완료/부분출고/출고완료는 모두 비활성화.
     // 단, 안전재고 건은 구매요청번호 없이(구매대기 상태) 바로 입고하므로, 잔여수량이 남아 있으면 활성화한다.
     // 백그라운드 저장 중인 카드는 입고/출고/수정을 모두 잠근다(inboundSavingRows 참고).
     const isSaving = inboundSavingRows.has(r.rowIndex);
     const canReceive = !isSaving && (isSafetyStock
       ? (r.requestedQty - r.cumulativeQty) > 0 && !r.outboundDone
       : (r.status === '구매완료' || r.status === '부분입고'));
-    // 출고 진행 상태(부분출고/출고완료)가 status 표시를 덮어쓸 수 있으므로, 출고완료 버튼 활성화
-    // 여부는 status 문자열이 아니라 원본 입고수량(누적입고수량 > 0)으로 판단한다 — 일부라도
-    // 입고되어 재고에 반영됐다면 그만큼은 출고할 수 있어야 한다.
-    // 재고사용(O)/부분입고/입고완료/부분출고는 활성화하고, 출고완료(전량 출고됨)와 안전재고 건은 비활성화한다.
-    // 입고된 수량을 이미 다 출고한 건(출고 가능 수량 0)도 비활성화한다.
+    // [출고]: 출고 가능(O)·출고+보충 건은 재고로(요청수량까지), 구매필요 건은 입고된 수량까지 요청자에게 출고한다.
     const hasInboundQty = r.cumulativeQty > 0;
     const canShipOut = !isSaving && !isSafetyStock && !isReplenish && !r.converted && !r.outboundDone &&
-      (stockUseUpper === 'O' || hasInboundQty) && shippableOf_(r) > 0;
+      (isStockUsed || isRefill || hasInboundQty) && shippableOf_(r) > 0;
 
-    // "수정" 버튼: 입고완료/부분출고/출고완료 건에만 표시하고, 그 건이 확정된 당일(최종입고일/최종출고일)에만
-    // 활성화한다. 입고완료 건은 입고수량을, 부분출고/출고완료 건은 출고수량을 고친다(onInboundEditClick).
-    const isEditableStatus = r.status === '입고완료' || r.status === '부분출고' || r.status === '출고완료';
-    const editDateStr = r.status === '입고완료' ? r.lastInboundDate : r.lastOutboundDate;
+    // "수정" 버튼: 입고완료/부분출고/출고완료 건(출고+보충은 출고·입고 단계 각각)에 표시하고, 당일에만 활성화한다.
+    const editTarget = inboundEditTarget_(r);
+    const isEditableStatus = !!editTarget;
+    const editDateStr = editTarget === 'inbound' ? r.lastInboundDate : r.lastOutboundDate;
     const isEditableToday = isEditableStatus && isTodayDateStr_(editDateStr);
     const canEdit = isEditableToday && !isSaving;
 
-    // 재고사용/구매필요/구매보류 활성화 규칙:
-    //  - 구매완료 계열(STOCK_USAGE_LOCKED_STATUSES)로 넘어간 건은 이미 절차가 진행된 것으로 보고
-    //    3개 버튼 모두 잠근다.
-    //  - 재고확인중/구매대기(아직 확정 전)는 3개 버튼 모두 열어둔다 — 구매대기에서도 구매필요를
-    //    다시 눌러 값을 바꿀 수 있어야 하므로 이미 선택된 값이라고 잠그지 않는다.
-    //  - 재고사용/구매보류로 이미 전환된 건은 그 버튼 자신만 잠그고(선택됨 표시), 나머지 둘은
-    //    열어 두어 언제든 다시 전환할 수 있게 한다.
-    // 안전재고 건은 재고사용/구매필요/구매보류 3개 버튼을 모두 잠근다.
-    // 환경안전 취합 건(취합번호가 붙었거나, [안전용품구매]·출고 [구매요청]으로 들어온 취합대기)은 [환경안전 취합] 화면에서 처리한다.
-    const isEnvCollectLocked = !!r.collectNo || (r.status === ENV_COLLECT_WAITING && r.buyThenOut);
-    const stockActionsLocked = isSafetyStock || isEnvCollectLocked || STOCK_USAGE_LOCKED_STATUSES.indexOf(r.status) !== -1;
-    const disableStockUsedBtn = stockActionsLocked || (r.status === '재고사용' && isStockUsed);
-    const disablePurchaseNeededBtn = stockActionsLocked;
-    const disableOnHoldBtn = stockActionsLocked || (r.status === '구매보류' && isOnHold);
-    // 1행: 재고사용/구매필요/구매보류/수량변경 (최대 4버튼, 동일 너비). 2행: 입고/출고/취소 (최대
-    // 3버튼, 동일 너비) — 수정은 입고/출고 옆에 두되(입고완료/출고완료 건에서만 나타남), 취소와는
-    // 상태가 서로 배타적이라(수정: 입고완료/출고완료, 취소: 재고확인중/구매대기/재고사용) 2행에
-    // 동시에 보이는 버튼은 항상 3개를 넘지 않는다.
-    const stockButtonsHtml = canManageInbound() ? `
-      <button type="button" class="btn btn-small btn-secondary inbound-stock-btn${isStockUsed ? ' is-selected' : ''}" data-row-index="${r.rowIndex}" data-value="O" ${disableStockUsedBtn ? 'disabled' : ''}>재고사용${isStockUsed ? ' ✓' : ''}</button>
-      <button type="button" class="btn btn-small btn-secondary inbound-stock-btn${isPurchaseNeeded ? ' is-selected' : ''}" data-row-index="${r.rowIndex}" data-value="X" ${disablePurchaseNeededBtn ? 'disabled' : ''}>구매필요${isPurchaseNeeded ? ' ✓' : ''}</button>
-      <button type="button" class="btn btn-small btn-secondary inbound-stock-btn is-hold${isOnHold ? ' is-selected' : ''}" data-row-index="${r.rowIndex}" data-value="보류" ${disableOnHoldBtn ? 'disabled' : ''}>구매보류${isOnHold ? ' ✓' : ''}</button>
-    ` : '';
+    // 판정 버튼(하이닉스 5단계, 자재담당자·관리자):
+    //  - 일반 요청: [출고+보충] [출고만] [구매필요]. 재고가 요청수량보다 적으면 앞의 둘은 비활성("재고 부족 — 구매필요").
+    //  - 직접출고 행: [구매 안 함](O) [구매필요](X) — 지금처럼 담당자 O/X.
+    //  - 재고보충·안전재고·환경안전 취합 건: 판정 버튼 없음/잠금.
+    //  - 구매완료 이후·출고 시작·ERP 청구서 등록 후에는 모두 잠근다. 그 전에는 다른 판정으로 바꿀 수 있다(되돌리기).
+    //    이미 고른 [출고+보충]/[출고만]은 그 버튼만 잠그고, [구매필요]는 추가 구매 수량을 바꾸려고 다시 누를 수 있다.
+    // 환경안전 취합 건(취합번호가 붙었거나, [안전용품구매]로 들어온 취합대기)은 [환경안전 취합] 화면에서 처리한다.
+    const isEnvCollectLocked = !!r.collectNo || (r.status === ENV_COLLECT_WAITING && r.envSupplyRequest);
+    const erpLocked = ERP_LOCKED_STATUSES_VIEW.indexOf(String(r.erpStatus || '').trim()) !== -1;
+    const stockActionsLocked = isSaving || isSafetyStock || isEnvCollectLocked || erpLocked || shipped > 0 ||
+      r.status === '취소' || STOCK_USAGE_LOCKED_STATUSES.indexOf(r.status) !== -1;
+    const stockShort = !(r.stockExempt || isEnvSafetyCode_(r.itemId)) && (Number(r.stockQty) || 0) < (Number(r.requestedQty) || 0);
+    let stockButtonsHtml = '';
+    let stockHintHtml = '';
+    if (canManageInbound() && !isStockRefill && !isSafetyStock) {
+      const btn = (value, label, selected, disabled) =>
+        `<button type="button" class="btn btn-small btn-secondary inbound-stock-btn${selected ? ' is-selected' : ''}" data-row-index="${r.rowIndex}" data-value="${value}" ${disabled ? 'disabled' : ''}>${label}${selected ? ' ✓' : ''}</button>`;
+      if (isReplenish) {
+        stockButtonsHtml = btn('O', '구매 안 함', isStockUsed, stockActionsLocked || isStockUsed) +
+          btn('X', '구매필요', stockUseUpper === 'X', stockActionsLocked);
+      } else {
+        stockButtonsHtml = btn('REFILL', '출고+보충', isRefill, stockActionsLocked || isRefill || stockShort) +
+          btn('O', '출고만', isStockUsed, stockActionsLocked || isStockUsed || stockShort) +
+          btn('X', '구매필요', isPurchaseNeeded, stockActionsLocked);
+        if (stockShort && !stockActionsLocked) {
+          // TODO(부분출고): 재고가 요청수량보다 적을 때 있는 만큼 먼저 줄지는 현장 확인 중. 지금은 구매필요만.
+          stockHintHtml = `<div class="inbound-edit-hint muted">재고 부족 — 구매필요 (현재고 ${Number(r.stockQty).toLocaleString()} / 요청 ${Number(r.requestedQty).toLocaleString()})</div>`;
+        }
+      }
+    }
 
     const qtyEditHtml = canEditRequestedQty(r)
       ? `<button type="button" class="btn btn-small btn-secondary inbound-qty-edit-btn" data-row-index="${r.rowIndex}">수량변경</button>`
@@ -4194,11 +4086,6 @@
     const cancelHtml = canCancelInbound(r)
       ? `<button type="button" class="btn btn-small inbound-cancel-btn btn-danger" data-row-index="${r.rowIndex}">취소</button>`
       : '';
-    // [재고 전환]: 구매후출고 건(전환 전·취소 아님·출고완료 아님), 자재담당자·관리자만.
-    const canConvert = canManageInbound() && r.buyThenOut && !r.converted && !r.outboundDone && r.status !== '취소' && !isSaving;
-    const convertHtml = canConvert
-      ? `<button type="button" class="btn btn-small btn-secondary inbound-convert-btn" data-row-index="${r.rowIndex}">재고 전환</button>`
-      : '';
 
     const editHintHtml = isSaving
       ? `<div class="inbound-edit-hint muted">저장 중입니다. 잠시 후 다시 시도하세요</div>`
@@ -4212,13 +4099,13 @@
     const row2Html = (receiveShipEditHtml || cancelHtml)
       ? `<div class="inbound-card-actions inbound-card-actions-row2">${receiveShipEditHtml}${cancelHtml}</div>`
       : '';
-    const row3Html = convertHtml ? `<div class="inbound-card-actions inbound-card-actions-row2">${convertHtml}</div>` : '';
 
-    const actionsHtml = (row1Html || row2Html || row3Html) ? `${row1Html}${row2Html}${row3Html}${editHintHtml}` : '';
+    const actionsHtml = (row1Html || row2Html) ? `${row1Html}${stockHintHtml}${row2Html}${editHintHtml}` : '';
+    const badgeKey = r.category || r.status;
 
     return `
-      <div class="card inbound-card${r.waitingQty > 0 && !r.converted ? ' inbound-card-waiting' : ''}" data-row-index="${r.rowIndex}">
-        ${buyThenOutBadgesHtml_(r)}
+      <div class="card inbound-card" data-row-index="${r.rowIndex}">
+        ${inboundTagsHtml_(r)}
         <div class="inbound-card-meta">
           ${r.requestDate ? `<span>요청일자 ${formatPoDate(r.requestDate)}</span>` : ''}
           ${(r.route || r.zone) ? `<span>· ${escapeHtml(r.route || r.zone)}</span>` : ''}
@@ -4232,7 +4119,7 @@
             ${r.note1 ? `<span class="inbound-card-note">${escapeHtml(r.note1)}</span>` : ''}
             ${r.note2 ? `<span class="inbound-card-note">${escapeHtml(r.note2)}</span>` : ''}
           </div>
-          <span class="po-status-tag ${statusBadgeClass(r.status)}">${escapeHtml(r.status)}</span>
+          <span class="po-status-tag ${statusBadgeClass(badgeKey)}">${escapeHtml(inboundStatusText_(r))}</span>
         </div>
         ${r.note ? `<div class="inbound-card-set-tag">${escapeHtml(r.note)}</div>` : ''}
         <div class="inbound-card-qty">
@@ -4247,49 +4134,96 @@
     `;
   }
 
-  // "재고사용"/"구매필요"/"구매보류" 버튼: 재고사용(O,X) 컬럼을 O, X 또는 보류로 바꾼다.
+  // 판정 버튼([출고+보충]/[출고만]/[구매필요], 직접출고 행은 [구매 안 함]/[구매필요]).
+  // [구매필요](일반 요청)는 '추가 구매 수량'(선택, 기본 0)을 입력받는다 — 0보다 크면 서버가 같은 자재의 재고보충 행을 따로 만든다.
   // 낙관적 업데이트: API 응답을 기다리지 않고 화면을 즉시 갱신한 뒤, 백그라운드에서 Sheet를
   // 갱신한다. 실패하면 클릭 전 원래 행 데이터로 되돌리고 오류 메시지를 띄운다.
-  async function onInboundStockUsageClick(e) {
+  function onInboundStockUsageClick(e) {
     const btn = e.currentTarget;
     const rowIndex = Number(btn.dataset.rowIndex);
     const value = btn.dataset.value;
-    const label = INBOUND_STOCK_ACTION_LABELS[value] || value;
-    if (!confirm(`${label}(으)로 처리하시겠습니까?`)) return;
-
     const original = state.inboundRows.find((r) => r.rowIndex === rowIndex);
     if (!original) return;
+    const label = original.replenish && value === 'O' ? '구매 안 함' : (INBOUND_STOCK_ACTION_LABELS[value] || value);
+    if (value === 'X' && !original.replenish) {
+      openPurchaseNeededModal_(original);
+      return;
+    }
+    const desc = value === 'REFILL'
+      ? '재고로 출고하고, 같은 수량을 구매해 재고를 채웁니다.'
+      : (value === 'O' && !original.replenish ? '재고로 출고하고 끝납니다(구매 없음).' : '');
+    if (!confirm(`${original.itemName} ${Number(original.requestedQty).toLocaleString()}개\n${label}(으)로 처리하시겠습니까?${desc ? '\n' + desc : ''}`)) return;
+    submitStockUsage_(original, value, 0, label);
+  }
 
+  // [구매필요] 확인 창: 추가 구매 수량(재고용, 선택). 요청 행의 요청수량은 바뀌지 않는다.
+  function openPurchaseNeededModal_(row) {
+    const html = `
+      <div class="modal-sheet">
+        <h3>구매필요</h3>
+        <p class="muted">${escapeHtml(row.itemName)} (${escapeHtml(row.itemId)}) · 요청 ${escapeHtml(row.requester || '-')} ${Number(row.requestedQty).toLocaleString()}개</p>
+        <p class="muted">구매 → 입고 → [출고]로 요청자에게 출고합니다.</p>
+        <label class="field-label">추가 구매 수량 (선택, 재고용)</label>
+        <input type="number" id="purchase-needed-extra" class="input" min="0" step="1" inputmode="numeric" value="0" />
+        <p class="muted">0보다 크면 같은 자재를 재고용으로 따로 구매합니다(재고보충, 입고되면 재고로만). 다시 판정하면 아직 구매 전인 이전 추가 구매는 취소됩니다.</p>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="purchase-needed-cancel">취소</button>
+          <button class="btn btn-primary" id="purchase-needed-confirm">구매필요</button>
+        </div>
+      </div>
+    `;
+    openModal(html);
+    $('#purchase-needed-cancel').addEventListener('click', closeModal);
+    $('#purchase-needed-confirm').addEventListener('click', () => {
+      const raw = $('#purchase-needed-extra').value.trim();
+      const extra = raw === '' ? 0 : Number(raw);
+      if (!Number.isInteger(extra) || extra < 0) {
+        toast('추가 구매 수량은 0 이상의 정수로 입력하세요.', 'error');
+        return;
+      }
+      closeModal();
+      submitStockUsage_(row, 'X', extra, '구매필요');
+    });
+  }
+
+  async function submitStockUsage_(original, value, extraQty, label) {
     updateInboundRowInPlace(buildOptimisticStockUsageRow_(original, value));
-
     try {
-      const updatedRow = await Api.post('updateStockUsage', { site: state.site, rowIndex, value, pin: state.user.pin });
-      toast(updatedRow && updatedRow.status === ENV_COLLECT_WAITING
-        ? `${label} 처리: 환경안전 자재라 취합대기로 보냈습니다([환경안전 취합] 화면에서 확정).`
-        : `${label} 처리되었습니다.`, 'success');
+      const updatedRow = await Api.post('updateStockUsage', {
+        site: state.site, rowIndex: original.rowIndex, value, extraQty, pin: state.user.pin
+      });
+      const parts = [`${label} 처리되었습니다.`];
+      if (updatedRow && updatedRow.status === ENV_COLLECT_WAITING) parts.push('환경안전 자재라 취합대기로 보냈습니다([환경안전 취합] 화면에서 확정).');
+      if (updatedRow && updatedRow.extraCreated) parts.push(`재고보충 ${updatedRow.extraCreated}개를 따로 구매 요청했습니다.`);
+      if (updatedRow && updatedRow.extraCancelled) parts.push(`이전 추가 구매 ${updatedRow.extraCancelled}건은 취소했습니다.`);
+      if (updatedRow && updatedRow.extraKept) parts.push(`이미 구매가 진행된 추가 구매 ${updatedRow.extraKept}건은 그대로 두었습니다.`);
+      toast(parts.join(' '), 'success');
       updateInboundRowInPlace(updatedRow);
+      if (updatedRow && (updatedRow.extraCreated || updatedRow.extraCancelled)) fetchInboundRows();
     } catch (err) {
       updateInboundRowInPlace(original);
       toast(err.message || '처리 중 오류가 발생했습니다.', 'error');
     }
   }
 
-  // updateStockUsage 낙관적 업데이트용: 서버 응답 없이도 새 상태/카테고리를 미리 계산한다.
-  // 구매요청번호가 이미 등록된 행(구매완료 계열: 구매완료/부분입고/입고완료)에서 "구매필요"를
-  // 누른 경우는 서버(computeInboundStatus_)와 동일하게 기존 상태를 그대로 유지한다.
+  // updateStockUsage 낙관적 업데이트용: 서버 응답 없이도 새 상태/카테고리를 미리 계산한다(서버 computeInboundStatus_와 같은 규칙).
   function buildOptimisticStockUsageRow_(row, value) {
-    const clone = Object.assign({}, row, { stockUse: value });
-    const hasPurchaseReqNo = row.status === '구매완료' || row.status === '부분입고' || row.status === '입고완료';
+    const clone = Object.assign({}, row, { stockUse: value === 'O' ? 'O' : 'X', refill: value === 'REFILL', outStatus: '' });
     if (value === 'O') {
       clone.status = '재고사용';
+      clone.category = row.replenish ? '보충안함' : '재고사용';
+      clone.shipLimitQty = Number(row.requestedQty) || 0;
+    } else if (value === 'REFILL') {
+      clone.status = '구매대기';
+      clone.outStatus = '재고사용';
       clone.category = '재고사용';
-    } else if (value === '보류') {
-      clone.status = '구매보류';
-      clone.category = '구매보류';
-    } else if (value === 'X' && !hasPurchaseReqNo) {
+      clone.shipLimitQty = Number(row.requestedQty) || 0;
+    } else {
       clone.status = '구매대기';
       clone.category = '구매대기';
+      clone.shipLimitQty = 0;
     }
+    clone.shippableQty = Math.max(0, clone.shipLimitQty - (Number(row.shippedQty) || 0));
     return clone;
   }
 
@@ -4297,7 +4231,7 @@
   // 계산한다. 실제 반영(재고 증가/입고여부 갱신)은 이어서 백그라운드로 부르는 inboundByManager_
   // (2단계)가 처리하며, 그 결과로 이 값은 다시 한 번 갱신된다.
   function buildOptimisticInboundRow_(row, check) {
-    return Object.assign({}, row, {
+    const next = Object.assign({}, row, {
       cumulativeQty: check.cumulativeAfter,
       remainingQty: Math.max(0, check.requestedQty - check.cumulativeAfter),
       status: check.status,
@@ -4305,12 +4239,30 @@
       lastInboundDate: todayDateStr_(),
       shipLimitQty: undefined // 누적입고수량이 바뀌었으므로 shipLimitOf_가 새 값으로 다시 계산하게 한다
     });
+    // [출고+보충] 건: 집계 칸은 출고 단계가 남았으면 그대로, 다 내보냈으면 구매 단계(입고완료면 출고완료).
+    if (row.refill && row.outStatus !== '출고완료') next.category = row.category;
+    else if (row.refill) next.category = check.status === '입고완료' ? '출고완료' : check.status;
+    return next;
   }
 
   // "출고완료" 처리 낙관적 업데이트용: checkOutboundQty(1단계)가 돌려준 결과로 새 상태/수량을
   // 미리 계산한다. 실제 반영(출고 이력 기록/재고 차감/출고수량 갱신)은 이어서 백그라운드로 부르는
   // outboundComplete_(2단계)가 처리하며, 그 결과로 이 값은 다시 한 번 갱신된다.
   function buildOptimisticOutboundRow_(row, check) {
+    // [출고+보충] 건은 status가 구매 단계라 그대로 두고 출고 단계(outStatus)와 집계 칸만 바꾼다.
+    if (row.refill) {
+      return Object.assign({}, row, {
+        shippedQty: check.shippedCumulative,
+        remainingShipQty: Math.max(0, check.requestedQty - check.shippedCumulative),
+        shipLimitQty: check.shipLimitQty,
+        shippableQty: check.shippableQty,
+        outStatus: check.status,
+        category: check.status === '출고완료' ? (row.status === '입고완료' ? '출고완료' : row.status) : check.status,
+        outboundDone: check.status === '출고완료',
+        outboundPartial: check.status === '부분출고',
+        lastOutboundDate: todayDateStr_()
+      });
+    }
     return Object.assign({}, row, {
       shippedQty: check.shippedCumulative,
       remainingShipQty: Math.max(0, check.requestedQty - check.shippedCumulative),
@@ -4419,25 +4371,19 @@
         // 여기서 통과하면 실제 반영을 기다리지 않고 화면을 먼저 입고완료/부분입고로 갱신한다.
         const check = await Api.post('checkInboundQty', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin });
         closeModal();
-        // 구매후출고 건: "바로 출고할까요?" 예 → 입고와 같은 수량을 이 구매 행에 연결된 출고로 처리(출고보충 없음).
-        // 아니오 → 입고만 하고 출고 대기로 남는다(나중에 [출고] 버튼).
-        const thenOutbound = !!(row.buyThenOut && !row.converted) &&
-          confirm(`${row.itemName} ${qty}개 입고합니다.\n요청자 ${row.requester || '-'}에게 바로 출고할까요?\n(취소 = 입고만 하고 출고 대기로 남김)`);
+        // 하이닉스 5단계: 입고 후 "바로 출고" 창은 없앴다. 구매필요 건은 입고 뒤 [출고]로 요청자에게 내보내고,
+        // 출고+보충·직접출고·재고보충 건의 입고분은 재고로만 들어간다.
         const original = state.inboundRows.find((r) => r.rowIndex === row.rowIndex);
         inboundSavingRows.add(row.rowIndex);
         if (original) updateInboundRowInPlace(buildOptimisticInboundRow_(original, check));
-        toast(thenOutbound ? '입고 후 바로 출고 처리 중입니다.' : '입고 처리되었습니다.', 'success');
+        toast(row.refill || row.replenish ? '입고 처리되었습니다(재고로).' : '입고 처리되었습니다.', 'success');
 
         // 2단계(백그라운드): 실제 반영(입고수량 갱신 + 재고 증가)은 화면 갱신 뒤에 진행하고,
         // 실패하면 방금 바꾼 카드를 원래 상태로 되돌린다. 끝날 때까지 카드 버튼은 잠겨 있다.
-        Api.post('inboundByManager', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin, thenOutbound })
+        Api.post('inboundByManager', { site: state.site, rowIndex: row.rowIndex, quantity: qty, pin: state.user.pin })
           .then((updatedRow) => {
             inboundSavingRows.delete(row.rowIndex);
             updateInboundRowInPlace(updatedRow);
-            if (thenOutbound) {
-              if (updatedRow.shipError) toast(`입고는 됐지만 출고 실패: ${updatedRow.shipError} (출고 대기로 남음)`, 'error');
-              else if (updatedRow.shippedNow) toast(`${row.itemName} ${updatedRow.shippedNow}개 출고까지 완료했습니다.`, 'success');
-            }
           })
           .catch((err) => {
             inboundSavingRows.delete(row.rowIndex);
@@ -4475,13 +4421,13 @@
     const stockQty = Math.max(0, Number(row.stockQty) || 0);
     // 재고 관리 제외 품목(자재코드 환경안전용품)은 재고와 관계없이 출고 가능 수량까지 출고한다.
     const shippable = stockExempt ? available : Math.min(available, stockQty);
-    const isStockUse = String(row.stockUse || '').trim().toUpperCase() === 'O';
+    const isStockUse = String(row.stockUse || '').trim().toUpperCase() === 'O' || !!row.refill;
     const basis = isStockUse
       ? `요청 ${Number(row.requestedQty).toLocaleString()}`
       : `입고 ${Number(row.cumulativeQty).toLocaleString()}`;
     const html = `
       <div class="modal-sheet">
-        <h3>출고완료 처리</h3>
+        <h3>출고 (요청출고 · ${escapeHtml(row.requester || '-')})</h3>
         <p class="muted">${escapeHtml(row.itemName)} (${escapeHtml(row.itemId)})</p>
         <p class="muted">요청수량 ${Number(row.requestedQty).toLocaleString()} · 입고수량 ${Number(row.cumulativeQty).toLocaleString()} · 재고수량 ${stockExempt ? '관리 제외' : stockQty.toLocaleString()} · 출고수량 ${Number(row.shippedQty).toLocaleString()}</p>
         <p class="muted">출고 가능 수량: ${shippable.toLocaleString()} (${basis} − 기출고 ${Number(row.shippedQty).toLocaleString()}${shippable < available ? ', 재고 부족으로 재고수량까지만' : ''})</p>
@@ -4561,7 +4507,7 @@
   // 누적입고수량, 재고사용 건: 요청수량)과 "현재 출고수량 + 재고수량"을 넘지 않아야 한다. 서버에서
   // 입고여부/출고여부를 새 값 기준으로 다시 판정하고, 현재고는 수정 전후 차이만큼 직접 증감한다.
   function openInboundEditModal(row) {
-    const isInboundEdit = row.status === '입고완료';
+    const isInboundEdit = inboundEditTarget_(row) === 'inbound';
     const requested = Math.max(0, Number(row.requestedQty) || 0);
     const currentQty = isInboundEdit ? Number(row.cumulativeQty) || 0 : Number(row.shippedQty) || 0;
     const label = isInboundEdit ? '입고 수량' : '출고 수량';
@@ -5404,7 +5350,7 @@
             <input type="checkbox" class="env-req-check" data-row="${r.rowIndex}" ${ec.selected.has(r.rowIndex) ? 'checked' : ''} ${excluded ? 'disabled' : ''} />
             <div class="env-req-main">
               ${escapeHtml(r.requester || '-')} · ${escapeHtml(r.requestDate || '')}${r.dueDate ? ' · 필요 ' + escapeHtml(r.dueDate) : ''}
-              ${r.buyThenOut ? '' : ' · <span class="muted">재고 채우기</span>'}
+              ${r.forRequester ? '' : ' · <span class="muted">재고 채우기</span>'}
               ${notes ? `<div class="env-req-note">${escapeHtml(notes)}</div>` : ''}
               ${excluded ? '<div class="muted">다음 취합으로 넘김</div>' : ''}
             </div>
