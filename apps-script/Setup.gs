@@ -800,9 +800,11 @@ function onEdit(e) {
 // 하이닉스 구매유형 조건표(프로젝트 문서 정리 결과). 공통: 설비구분 SCRUBBER, 원인부서 하이닉스팀,
 // 기타요청사유 = 명칭과 동일, 라인분리 N. 명칭의 날짜는 등록일 YYMMDD 6자리({YYMMDD}, Erp.gs erpTemplateValues_).
 // 이천 명칭은 "[SCR] 이천 하이닉스 …", 청주 명칭은 "[SCR]청주 하이닉스 …"([SCR] 뒤 띄어쓰기 없음). 용인은 아직 비활성이라 유형 없음.
-// 유무상/유무상상세(4단계 확정): 유상 유형 전부 → 유상 / REPAIR 유상자재, I-04 → 무상 / 유지보수(소모자재),
-//   환경안전(I-05·I-06·C-04) → 무상 / 환경안전용품, I-07 → 무상 / PART 보증기간 무상, C-05 → 무상 / REPAIR 무상자재.
-//   청주 C-04 환경안전용품은 소모품까지 포함해 구매한다. 이미 만든 시트는 "구매유형 조건표 교체(백업 후)" 메뉴로 반영.
+// 유무상/유무상상세(4단계 확정): 유상 유형 전부 → 유상 / REPAIR 유상자재,
+//   환경안전(I-05·C-04) → 무상 / 환경안전용품, I-07 → 무상 / PART 보증기간 무상, C-05 → 무상 / REPAIR 무상자재.
+//   이천 I-05·청주 C-04 환경안전용품은 소모품(사용설비 '소모품')까지 포함해 하나로 취합 구매한다(명칭에 {PART} 없음).
+//   이천 I-04 무상 소모품·I-06 환경안전 소모품은 없앴다(이천 환경안전 통합) — 미등록 구매 행은 조건표 교체 때 I-05로 바꾼다
+//   (PURCHASE_TYPE_CODE_REMAP). 이미 만든 시트는 "구매유형 조건표 교체(백업 후)" 메뉴로 반영.
 // KEY-FOUNDRY 건은 별도 유형 없음(일반 구매 유형, 청주 C-01). 긴급 건 명칭 표기 TODO는 Erp.gs ERP_URGENT_REASON_SUFFIX 참고.
 const PURCHASE_TYPE_SEED_COLUMNS = [
   '사이트', '유형코드', '구매유형', '기본값', '용도', '유무상', '유무상상세', '원인부서', '사유1', '사유2',
@@ -820,13 +822,16 @@ const HX_CONSUMABLE = '소모성자재(볼트,장갑,가스,포장지 등)';
 // 하이닉스 6단계: 청주 일반 구매 행에 라인(M11/M15)이 들어가지만 구매 청구서는 라인으로 나누지 않는다(라인분리 N,
 // 명칭에 {라인} 없음). TODO(청주 구매 라인분리): 라인별로 청구서를 나눠야 하면 구매유형 시트의 청주 유형 '라인분리'를 Y로만
 // 바꾸면 된다(Erp.gs 배치 묶음 키가 라인을 더한다). 명칭에 라인을 넣으려면 명칭템플릿에 {라인}, 표기는 구매라인 시트.
+// 조건표에서 없앤 유형코드 → 대신 쓸 코드(사이트별). 조건표 교체 때 ERP 등록 전(ERP상태 빈값/실패, 취소 아님) 구매 행만
+// 코드를 바꾸고(유형상태·제안근거 등은 그대로), 대기/등록중/완료 행은 그대로 둔다(applyPurchaseTypeTable_).
+const PURCHASE_TYPE_CODE_REMAP = {
+  '이천': { 'I-04': 'I-05', 'I-06': 'I-05' }
+};
 const PURCHASE_TYPE_SEED_ROWS = [
   ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 유상자재', 'N'],
   ['이천', 'I-02', '유상 세정', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 세정품목 발주', 'N'],
   ['이천', 'I-03', '유상 수리', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 수리품목 발주', 'N'],
-  ['이천', 'I-04', '무상 소모품', '', 'A/S자재', HX_FREE, '유지보수(소모자재)', HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} 소모품', 'N'],
-  ['이천', 'I-05', '환경안전용품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR] 이천 하이닉스 환경안전용품 {YYMMDD} {PART}', 'N'],
-  ['이천', 'I-06', '환경안전 소모품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '부자재', HX_CONSUMABLE, HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
+  ['이천', 'I-05', '환경안전용품', '', '환경안전용품', HX_FREE, HX_ENV_DETAIL, HX_DEPT, '점검관리', '안전용품', HX_SAME, '[SCR] 이천 하이닉스 환경안전용품 {YYMMDD}', 'N'],
   ['이천', 'I-07', 'CS무상', '', 'A/S자재', HX_FREE, 'PART 보증기간 무상', HX_DEPT, 'CS귀책 무상', '설비 WTY OUT 고장 대응', HX_SAME, '[SCR] 이천 하이닉스 무상 {YYMMDD} {PART}', 'N'],
   ['청주', 'C-01', '유상 일반', 'Y', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART}', 'N'],
   ['청주', 'C-02', '유상 수리', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR]청주 하이닉스 유상 {YYMMDD} {PART} 수리', 'N'],
@@ -914,7 +919,8 @@ function uniqueSheetName_(ss, base) {
  *  1) 현재 구매유형 시트를 '구매유형_백업_YYYYMMDD'로 복사
  *  2) 데이터 행을 조건표(PURCHASE_TYPE_SEED_ROWS)로 모두 바꿈(기존 열 유지, 원인부서/기타요청사유/라인분리는 맨 오른쪽에 추가)
  *  3) 유형제안규칙 시트를 '유형제안규칙_백업_YYYYMMDD'로 복사한 뒤 초기 규칙(PROPOSAL_RULE_SEED_ROWS)으로 교체
- *  4) 사이트별 구매발주및입고에서 ERP상태 빈값/실패이고 구매유형코드가 삭제된 코드인 행을 다시 제안(유형상태=제안)
+ *  4) PURCHASE_TYPE_CODE_REMAP: ERP 등록 전 행의 없앤 코드를 대신 쓸 코드로 바꿈(이천 I-04·I-06 → I-05)
+ *  5) 사이트별 구매발주및입고에서 ERP상태 빈값/실패이고 구매유형코드가 삭제된 코드인 행을 다시 제안(유형상태=제안)
  */
 function applyPurchaseTypeTable_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -944,6 +950,8 @@ function applyPurchaseTypeTable_() {
     clearProposalRuleCache_();
     SITES.forEach(site => {
       if (!ss.getSheetByName(poInSheetName_(site))) return;
+      const remap = remapPurchaseTypeCodes_(site);
+      if (remap) lines.push(site + ': ' + remap);
       lines.push(site + ': 삭제된 유형 행 다시 제안 ' + reproposeRows_(site, 'deleted') + '건');
     });
     SpreadsheetApp.flush();
@@ -953,6 +961,34 @@ function applyPurchaseTypeTable_() {
   } finally {
     lock.releaseLock();
   }
+}
+
+// 사이트 구매발주및입고에서 PURCHASE_TYPE_CODE_REMAP 코드를 바꾼다. ERP 등록 전(ERP상태 빈값/실패, 취소 아님) 행만
+// 바꾸고, 등록된(대기/등록중/완료) 행은 그대로 두고 건수만 알린다. 바꿀 표가 없는 사이트는 ''. 호출부에서 락을 잡는다.
+function remapPurchaseTypeCodes_(site) {
+  const map = PURCHASE_TYPE_CODE_REMAP[site];
+  if (!map || !Object.keys(map).length) return '';
+  const sheet = sheet_(poInSheetName_(site));
+  const heads = headers_(sheet);
+  if (heads.indexOf('구매유형코드') === -1) return '구매유형코드 열 없음(코드 바꾸기 건너뜀)';
+  const updates = {};
+  const changed = {};
+  const kept = {};
+  readAll_(sheet).forEach(r => {
+    const code = String(r['구매유형코드'] || '').trim();
+    if (!Object.prototype.hasOwnProperty.call(map, code)) return;
+    const st = erpStatusOf_(r);
+    if ((st !== '' && st !== ERP_STATUS.FAILED) || isCancelledRow_(r)) {
+      kept[code] = (kept[code] || 0) + 1;
+      return;
+    }
+    updates[r._row] = { '구매유형코드': map[code] };
+    changed[code] = (changed[code] || 0) + 1;
+  });
+  writeErpUpdates_(sheet, heads, updates);
+  const fmt = o => Object.keys(o).map(k => k + ' ' + o[k] + '건').join(', ') || '없음';
+  return '유형코드 바꿈(' + Object.keys(map).map(k => k + '→' + map[k]).join(', ') + ') ' + Object.keys(updates).length +
+    '건 [' + fmt(changed) + '] / 등록·취소 건 그대로 [' + fmt(kept) + ']';
 }
 
 function setupPurchaseTypeSheetFromMenu() {

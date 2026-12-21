@@ -5301,19 +5301,12 @@
     return v != null ? v : r.qty;
   }
 
-  // 이천: 환경안전용품만 I-05 / 소모품만 I-04 / 섞이면 I-06, 청주: C-04 (서버 Erp.gs envCollectTypeCode_와 같은 규칙, 확정은 서버가 정한다).
+  // 사이트마다 한 유형: 이천 I-05, 청주 C-04 — 환경안전용품·소모품을 구분하지 않는다
+  // (서버 Erp.gs envCollectTypeCode_와 같은 규칙, 확정은 서버가 정한다).
   function envCollectTypePreview(rows) {
     const data = state.envCollect.data;
-    const map = data && data.typeCodes;
-    if (!map || !rows.length) return null;
-    let safety = false;
-    let consumable = false;
-    rows.forEach((r) => {
-      if (r.kind === 'safety' || r.kind === 'mixed') safety = true;
-      if (r.kind === 'consumable' || r.kind === 'mixed') consumable = true;
-    });
-    const code = safety && consumable ? map.mixed : consumable ? map.consumable : safety ? map.safety : '';
-    if (!code) return null;
+    const code = data && (data.typeCode || (data.typeCodes && data.typeCodes.safety));
+    if (!code || !rows.length || !rows.some((r) => r.kind)) return null;
     const t = (data.types || []).find((x) => x.code === code);
     return { code, name: t ? t.name : '', missing: !t, incomplete: !!(t && t.incomplete) };
   }

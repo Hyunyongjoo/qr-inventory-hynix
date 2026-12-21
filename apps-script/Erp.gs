@@ -479,27 +479,19 @@ function isEnvSafetyCode_(code) {
 // 사용설비가 '환경안전용품'·'소모품'인 품목은 실제 자재코드가 있어 정상 출고·거래명세서·재고 관리 대상이다.
 
 // ------------------------- 환경안전 취합 구매 유형 -------------------------
-// 취합번호 하나 = 청구서 1건. 유형은 취합한 자재들의 사용설비로 정한다(Code.gs envCollectKindOf_):
-//  - 청주: 환경안전용품·소모품 모두 C-04
-//  - 이천: 환경안전용품만 I-05 / 소모품만 I-04 / 섞이면 I-06
+// 취합번호 하나 = 청구서 1건. 환경안전용품·소모품(사용설비, Code.gs envCollectKindOf_)을 구분하지 않고 사이트마다 한 유형:
+//  - 이천: I-05 / 청주: C-04 (이천 환경안전 통합: 예전 I-04 소모품·I-06 섞임 분기는 없앴다)
 const ENV_COLLECT_TYPE_CODES = {
-  '이천': { safety: 'I-05', consumable: 'I-04', mixed: 'I-06' },
-  '청주': { safety: 'C-04', consumable: 'C-04', mixed: 'C-04' }
+  '이천': 'I-05',
+  '청주': 'C-04'
 };
 const ENV_COLLECT_TYPE_REASON = '환경안전 취합';
 
-// kinds = ['safety' | 'consumable', ...] (행마다 envCollectKindOf_ 결과, 'mixed'도 가능). 정할 수 없으면 ''.
+// kinds = ['safety' | 'consumable' | 'mixed', ...] (행마다 envCollectKindOf_ 결과). 환경안전 자재가 하나라도 있으면
+// 그 사이트의 취합 유형, 없거나 유형이 없는 사이트면 ''.
 function envCollectTypeCode_(site, kinds) {
-  const map = ENV_COLLECT_TYPE_CODES[site];
-  if (!map) return '';
-  const set = {};
-  (kinds || []).forEach(k => {
-    if (k === 'mixed') { set.safety = true; set.consumable = true; } else if (k) set[k] = true;
-  });
-  if (set.safety && set.consumable) return map.mixed;
-  if (set.consumable) return map.consumable;
-  if (set.safety) return map.safety;
-  return '';
+  const code = ENV_COLLECT_TYPE_CODES[site] || '';
+  return code && (kinds || []).some(Boolean) ? code : '';
 }
 
 function isHqSafetySupplyRow_(r, ctx) {

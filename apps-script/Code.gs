@@ -1190,11 +1190,13 @@ function envCollectList_(body) {
         kind: envCollectKindOf_(equipment)
       };
     });
-  const map = ENV_COLLECT_TYPE_CODES[site] || null;
+  // 사이트 취합 유형 하나(이천 I-05 / 청주 C-04). typeCodes는 예전 앱 화면 호환용(세 값 모두 같은 코드).
+  const typeCode = ENV_COLLECT_TYPE_CODES[site] || '';
   const types = purchaseTypesForSite_(site)
-    .filter(t => map && [map.safety, map.consumable, map.mixed].indexOf(t.code) !== -1)
+    .filter(t => typeCode && t.code === typeCode)
     .map(t => ({ code: t.code, name: t.name, enabled: t.enabled, incomplete: t.incomplete }));
-  return { site, rows, typeCodes: map, types };
+  const typeCodes = typeCode ? { safety: typeCode, consumable: typeCode, mixed: typeCode } : null;
+  return { site, rows, typeCode, typeCodes, types };
 }
 
 // 취합번호: 취합-이천-261217-1 (사이트별 당일 순번).
