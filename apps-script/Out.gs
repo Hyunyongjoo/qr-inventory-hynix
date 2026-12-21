@@ -252,7 +252,9 @@ function buildOutGroups_(site, rows, ctx) {
       return;
     }
     const paid = stripSpaces_(r.note).indexOf(OUT_FREE_NOTE_WORD) !== -1 || isEnvCollectEquipment_(eq) ? OUT_FREE : OUT_PAID;
-    const lineKey = normalizeLine_(r.line);
+    // 하이닉스 6단계: 청주 출고 시트에 라인(M11/M15)이 들어가지만, 라인은 비고로 구분하기로 해 묶음 키에 넣지 않는다
+    // (5단계까지 라인 열은 늘 빈칸이었으므로 묶음·batchId가 지금과 같다).
+    const lineKey = '';
     // 하이닉스 묶음 기준: 사이트 + 출고일자 + 유무상 + 비고(특이사항) + 키파운드리 여부.
     // 비고가 다르면 청구서를 나눈다(ERP 비고가 품목별인지 건별인지 확인 전이라 안전하게 분리).
     const noteKey = String(r.note || '').trim().replace(/\s+/g, ' ');

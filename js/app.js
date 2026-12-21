@@ -11,10 +11,12 @@
   const DEBUG_QR = true;
   // SK하이닉스 사이트. 서버(Code.gs SITES/ZONES)와 같아야 한다.
   const SITES = ['이천', '청주', '용인'];
-  // 하이닉스는 구매·출고 모두 라인 구분이 없다(라인 선택 화면/입력칸 없음, 시트 라인 열은 빈칸). Code.gs ZONES와 같게.
+  // 하이닉스 라인. Code.gs ZONES와 같게. 이천·용인은 라인 구분이 없다(시트 라인 열은 빈칸).
+  // 하이닉스 6단계: 청주만 구매 진입에 [M11] [M15] 버튼(= 일반 구매 + 라인)을 보여 주고, 그 요청 행의 라인 열에 저장한다.
+  // 출고 화면은 라인 선택 없이 특이사항 라인 버튼(출고특이사항버튼 시트)으로 구분하고, 서버가 출고 시트 라인 열을 채운다.
   const ZONES = {
     '이천': [],
-    '청주': [],
+    '청주': ['M11', 'M15'],
     '용인': []
   };
   // 구매경로(서버 Code.gs ROUTE_*와 같은 값). 직접출고 = 요청 없이 출고 화면에서 출고할 때 자동으로 만든 구매 행
@@ -399,11 +401,16 @@
 
   // 구매 종류 선택 화면(view-line을 그대로 쓴다). 라인 버튼 대신 구매 종류 버튼을 이 순서로 보여 준다:
   // [일반 구매] [세정] [수리] [안전용품구매] (+ 안전재고구매: SAFETY_STOCK_ENABLED일 때 관리자/자재담당자만)
-  // 하이닉스 5단계: 라인담당자에게는 [일반 구매](= 입고 요청)와 [안전용품구매]만 보인다(세정·수리는 자재담당자·관리자).
+  // 하이닉스 6단계: 라인이 있는 사이트(청주)는 [일반 구매] 자리에 라인 버튼을 보여 준다 → [M11] [M15] [세정] [수리] [안전용품구매].
+  //   라인 버튼은 일반 구매(입고 요청)와 같은 화면·흐름이고 state.scanZone에 라인이 들어가 요청 행 라인 열에 저장된다.
+  // 하이닉스 5단계: 라인담당자에게는 [일반 구매](또는 라인 버튼)와 [안전용품구매]만 보인다(세정·수리는 자재담당자·관리자).
   function renderLineButtons() {
-    $('#line-view-title').textContent = '구매 종류를 선택하세요';
+    const siteZones = ZONES[state.site] || [];
+    $('#line-view-title').textContent = siteZones.length ? '라인 또는 구매 종류를 선택하세요' : '구매 종류를 선택하세요';
     const grid = $('#line-grid');
-    const kinds = [{ kind: 'general', label: '일반 구매', zone: '' }];
+    const kinds = siteZones.length
+      ? siteZones.map((z) => ({ kind: 'general', label: z, zone: z }))
+      : [{ kind: 'general', label: '일반 구매', zone: '' }];
     if (canManageInbound()) {
       kinds.push({ kind: ROUTE_CLEANING, label: '세정', zone: '' }, { kind: ROUTE_REPAIR, label: '수리', zone: '' });
     }
@@ -411,11 +418,11 @@
     if (SAFETY_STOCK_ENABLED && canManageInbound()) {
       kinds.push({ kind: 'safetyStock', label: '안전재고구매', zone: SAFETY_STOCK_ZONE, cls: ' site-btn-safety' });
     }
-    grid.innerHTML = kinds.map((k) =>
-      `<button class="site-btn${k.cls || ''}" data-kind="${escapeHtml(k.kind)}">${escapeHtml(k.label)}</button>`).join('');
+    grid.innerHTML = kinds.map((k, i) =>
+      `<button class="site-btn${k.cls || ''}" data-idx="${i}">${escapeHtml(k.label)}</button>`).join('');
     $$('.site-btn', grid).forEach((btn) => {
       btn.addEventListener('click', () => {
-        const k = kinds.find((x) => x.kind === btn.dataset.kind);
+        const k = kinds[Number(btn.dataset.idx)];
         state.purchaseKind = k.kind;
         state.scanZone = k.zone;
         goToPurchase();
@@ -1677,9 +1684,11 @@
     $('#purchase-note1').value = '';
     $('#purchase-note2').value = '';
     switchView('purchase');
+    // 청주 라인 버튼으로 들어온 일반 구매는 라인을 보여 준다(예: 청주 · M11 · 구매요청).
     const kindLabel = state.scanZone === SAFETY_STOCK_ZONE ? '안전재고구매'
       : state.scanZone === SAFETY_SUPPLY_ZONE ? '안전용품구매'
       : isQuickPurchase() ? state.purchaseKind
+      : state.scanZone ? state.scanZone
       : '일반 구매';
     $('#purchase-context-label').textContent = `${state.site} · ${kindLabel} · 구매요청`;
     // [세정]/[수리] 화면은 자재 검색 대신 세정수리항목 시트의 항목 버튼을 보여 준다.
@@ -3659,10 +3668,14 @@
   // 관리자/자재담당자에게만 보인다 — 전체 라인(빈 값) 선택 시에는 서버가 라인으로 필터링하지
   // 않으므로 권한과 무관하게 안전재고/안전용품 건이 이미 포함되어 있다.
   // 하이닉스: 라인 대신 '구분'(구매경로) 필터 — 직접출고/재고보충/세정/수리/안전용품(+안전재고: 켜 둔 경우만).
+  // 하이닉스 6단계: 라인이 있는 사이트(청주)는 같은 선택칸 맨 앞에 라인(M11/M15)이 들어간다 — 전체/M11/M15/직접출고/…
+  //   (서버 poRowMatchesZone_: 라인 값은 '라인' 열, 구분 값은 구매경로 열로 거른다.)
   function populateInboundZoneOptions() {
     const sel = $('#inbound-zone-select');
     if (!sel) return;
     const zones = (ZONES[state.site] || []).slice();
+    const label = $('#inbound-zone-label');
+    if (label) label.textContent = zones.length ? '라인 / 구분 (선택)' : '구분 (선택)';
     zones.push(ROUTE_REPLENISH, ROUTE_STOCK_REFILL, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
     if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
     const current = sel.value;
@@ -4725,10 +4738,8 @@
     sel.classList.toggle('hidden', hideSelect);
     const label = $('#download-zone-label');
     if (label) label.classList.toggle('hidden', hideSelect);
-    if (!hideSelect) {
-      zones.push(SAFETY_SUPPLY_ZONE);
-      if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
-    }
+    // 하이닉스 6단계: 청주는 전체 라인/M11/M15만. 안전용품 옵션은 넣지 않는다(하이닉스 출고 시트 라인 열에는 '안전용품'이
+    // 없어 출고·거래명세서 파일이 비고, 안전용품 구분은 입고확인 화면의 구분 필터로 본다).
     const current = sel.value;
     sel.innerHTML = `<option value="">전체 라인</option>` +
       zones.map((z) => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join('');
@@ -4813,8 +4824,9 @@
     summaryEl.innerHTML = `<div class="empty-state">검색 중...</div>`;
 
     // 라인 '전체'면 서버가 라인별로 따로 합산하고 행마다 fileZone을 붙여 준다(라인별 파일 만들기용).
-    // 하이닉스는 라인 구분이 없어 라인별 파일로 나누지 않는다(byZone 끔, 파일 이름은 _전체).
-    const params = { site: state.site, startDate, endDate, zone, byZone: (zone || !(ZONES[state.site] || []).length) ? '' : '1' };
+    // 하이닉스는 라인별 파일로 나누지 않는다(byZone 끔, 파일 이름은 _전체). 6단계 청주도 같다 — '전체'면 한 파일에
+    // 라인 열(M11, M15를 콤마로)이 들어가고, 라인 하나만 받으려면 라인 선택칸에서 고른다.
+    const params = { site: state.site, startDate, endDate, zone, byZone: '' };
     try {
       // 거래명세서는 안전용품을 뺀 행 + 뺀 건수·사용설비 확인 필요 목록(withExcluded=1 → { rows, safetyExcluded, equipmentCheck }).
       const [purchase, outbound, txRes] = await Promise.all([
@@ -5037,7 +5049,9 @@
   // 거래명세서는 묶음마다 10줄 규칙으로 나누고 -1, -2 번호를 라인마다 1부터 붙인다.
   function buildDownloadEntries_(kind, rows, zone) {
     const meta = DOWNLOAD_KIND_META[kind];
-    const groups = zone ? [{ zone, rows }] : groupRowsByFileZone_(rows);
+    // byZone을 끈 검색(하이닉스)은 행에 fileZone이 없다 → '라인없음'이 아니라 '전체' 한 묶음.
+    const groups = zone ? [{ zone, rows }]
+      : (rows.some((r) => r.fileZone) ? groupRowsByFileZone_(rows) : [{ zone: '전체', rows }]);
     const notes = { qtyCheck: new Set(), overflow: new Set() };
     const perZone = [];
     const entries = [];

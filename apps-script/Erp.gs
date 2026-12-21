@@ -251,7 +251,8 @@ function defaultPurchaseType_(site) {
 // 시트가 없으면 처음 읽을 때 아래 초기값으로 만든다(10분 캐시, 편집·캐시 새로고침 메뉴로 바로 반영).
 const PURCHASE_LINE_SHEET_NAME = '구매라인';
 const PURCHASE_LINE_HEADERS = ['사이트', 'QR라인값', '청구서표기', '요청자'];
-// 하이닉스: 라인 구분이 없어 라인별 청구서표기·요청자는 해당 없음(빈 표 유지).
+// 하이닉스: 이천·용인은 라인 구분이 없고, 청주(6단계 M11/M15)는 구매 청구서를 라인으로 나누지 않아 빈 표 유지.
+// TODO(청주 구매 라인분리): 나눌 때 명칭 표기·요청자가 라인마다 다르면 여기(또는 구매라인 시트)에 청주 행을 넣는다.
 const PURCHASE_LINE_SEED_ROWS = [];
 const PURCHASE_LINE_CACHE_KEY = 'purchaseLines:v1';
 

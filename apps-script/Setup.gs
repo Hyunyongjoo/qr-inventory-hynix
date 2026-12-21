@@ -817,6 +817,9 @@ const HX_ENV_DETAIL = '환경안전용품';
 const HX_DEPT = '하이닉스팀';
 const HX_SAME = '{명칭과 동일}';
 const HX_CONSUMABLE = '소모성자재(볼트,장갑,가스,포장지 등)';
+// 하이닉스 6단계: 청주 일반 구매 행에 라인(M11/M15)이 들어가지만 구매 청구서는 라인으로 나누지 않는다(라인분리 N,
+// 명칭에 {라인} 없음). TODO(청주 구매 라인분리): 라인별로 청구서를 나눠야 하면 구매유형 시트의 청주 유형 '라인분리'를 Y로만
+// 바꾸면 된다(Erp.gs 배치 묶음 키가 라인을 더한다). 명칭에 라인을 넣으려면 명칭템플릿에 {라인}, 표기는 구매라인 시트.
 const PURCHASE_TYPE_SEED_ROWS = [
   ['이천', 'I-01', '유상 일반', 'Y', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 유상자재', 'N'],
   ['이천', 'I-02', '유상 세정', '', 'A/S자재', HX_PAID, HX_PAID_DETAIL, HX_DEPT, 'CS유상', '고객판매', HX_SAME, '[SCR] 이천 하이닉스 유상 {YYMMDD} 세정품목 발주', 'N'],

@@ -18,11 +18,13 @@
 const SITES = ['이천', '청주', '용인'];
 // 자재 사진 폴더(하이닉스용 Drive 폴더). 삼성용 폴더와 분리되어 있다.
 const MATERIAL_PHOTO_FOLDER_ID = '1Fk6AYj4lcMvlyoOq8DLfZs6B7-Fp3zZf';
-// 하이닉스는 구매·출고 모두 라인 구분이 없다. 라인 목록이 빈 사이트는 라인 검증(assertZone_)을 통과시키고
-// 시트의 '라인' 열에는 빈칸을 저장한다(열 자체는 나중에 쓸 수 있도록 남겨 둔다). js/app.js ZONES와 같게.
+// 하이닉스 라인. 라인 목록이 빈 사이트(이천·용인)는 라인 구분이 없어 시트의 '라인' 열에 빈칸을 저장한다.
+// 하이닉스 6단계: 청주만 구매 라인(M11/M15)을 다시 쓴다 — 일반 구매(입고 요청) 행에만 라인을 넣고(purchaseZoneFor_),
+// 세정·수리·안전용품·재고보충·직접출고 구매 행은 빈칸. 출고는 비고(특이사항) 라인 버튼으로 구분한다(outboundLineFor_).
+// js/app.js ZONES와 같게.
 const ZONES = {
   '이천': [],
-  '청주': [],
+  '청주': ['M11', 'M15'],
   '용인': []
 };
 // 구매발주및입고 '구매경로' 열 값(안전재고/안전용품 외 하이닉스에서 추가한 값).
@@ -518,14 +520,35 @@ function assertZone_(site, zone) {
 }
 
 // 구매요청 행의 라인 열 값. route = 구매경로(안전재고/안전용품/세정/수리/빈값=일반).
-//  - 라인 목록이 빈 사이트(하이닉스): 경로와 상관없이 빈칸 (경로는 구매경로 열로만 판단한다)
-//  - 안전재고: '안전재고' / 일반: 선택한 라인(ZONES 검증)
-//  - 안전용품: SUB_SITE_SAFETY_SITES 사이트면 요청자의 세부사이트(없으면 빈칸), 그 밖의 사이트는 '안전용품'
+//  - 라인 목록이 빈 사이트(이천·용인): 경로와 상관없이 빈칸 (경로는 구매경로 열로만 판단한다)
+//  - 라인 목록이 있는 사이트(하이닉스 6단계: 청주 M11/M15):
+//      일반 구매(입고 요청, route 빈값) = 선택한 라인 필수(ZONES 검증)
+//      세정·수리·안전용품·안전재고 등 다른 경로 = 빈칸 (하이닉스는 경로를 구매경로 열로만 판단한다)
+//    (삼성용의 '안전재고'/'안전용품'/세부사이트 라인 표식은 하이닉스에서 쓰지 않는다.)
 function purchaseZoneFor_(site, route, worker, requestedZone) {
-  if (!(ZONES[site] || []).length) return '';
-  if (route === SAFETY_STOCK_ZONE) return SAFETY_STOCK_ZONE;
-  if (route === SAFETY_SUPPLY_ZONE) return SUB_SITE_SAFETY_SITES.indexOf(site) !== -1 ? String(worker && worker.sub || '') : SAFETY_SUPPLY_ZONE;
-  return assertZone_(site, requestedZone);
+  const zones = ZONES[site] || [];
+  if (!zones.length) return '';
+  if (route) return '';
+  const z = String(requestedZone == null ? '' : requestedZone).trim();
+  if (!z) throw new Error(site + ' 일반 구매는 라인(' + zones.join('/') + ')을 골라 요청하세요. 앱을 완전히 닫았다 다시 연 뒤 구매 메뉴에서 라인 버튼으로 들어가세요.');
+  return assertZone_(site, z);
+}
+
+// 출고 시트 '라인' 열 값(직접출고). 하이닉스 6단계: 청주는 출고 특이사항(비고)의 라인 버튼(M11/M15)으로 구분한다.
+//  - 라인 목록이 빈 사이트: 빈칸
+//  - zone(앱이 보낸 값)이 라인 목록에 있으면 그 값
+//  - 아니면 특이사항에 라인 이름이 한 단어로 들어 있고 한 가지뿐이면 그 값(M11과 M15가 함께 있으면 빈칸)
+//  요청 건에 연결된 출고(shipPoRow_)는 요청 행의 라인을 그대로 쓴다.
+function outboundLineFor_(site, zone, note) {
+  const zones = ZONES[site] || [];
+  if (!zones.length) return '';
+  const z = String(zone == null ? '' : zone).trim();
+  if (z && zones.indexOf(z) !== -1) return z;
+  const words = String(note || '').toUpperCase().split(/[\s,\/·()\[\]]+/)
+    .map(w => w.replace(/(라인|LINE)$/, ''))
+    .filter(Boolean);
+  const hits = zones.filter(x => words.indexOf(x.toUpperCase()) !== -1);
+  return hits.length === 1 ? hits[0] : '';
 }
 
 // 구매발주및입고 행이 화면의 라인 필터(입고확인·구매 다운로드)에 맞는지. 안전용품/안전재고 필터는 구매경로 열로 본다
@@ -3015,12 +3038,17 @@ function shipPoRow_(site, row, qty, worker, userNote) {
     // Items 시트에서 삭제된 자재라도, 구매발주및입고 행에 남아있는 자재명/규격으로 출고 기록은 남긴다.
     item = { ItemID: itemId, ItemName: row['자재명'] || '', Spec: row['규격'] || '', Unit: '' };
   }
+  // 하이닉스 6단계: 출고 시트 라인 = 요청 행의 라인(청주 M11/M15). 청주는 라인을 출고 비고로 구분하므로,
+  // 출고 특이사항이 비어 있으면 라인 값을 비고에 넣는다(라인 목록에 있는 값일 때만).
+  const line = String(row['라인'] || '').trim();
+  const isSiteLine = (ZONES[site] || []).indexOf(line) !== -1;
+  const baseNote = String(userNote || '').trim() || (isSiteLine ? line : '');
   const txId = logTransaction_(site, {
     itemId, itemName: item.ItemName, spec: item.Spec, unit: item.Unit,
-    zone: row['라인'] || '', quantity: qty, worker: worker.name,
+    zone: line, quantity: qty, worker: worker.name,
     lineOrderNo: row['라인구매번호'] || '', outKind: OUT_KIND_REQUEST,
     // 구매 행 특이사항에 '무상'이 있으면(출고 화면 [구매요청] 무상 등) 출고 비고에도 '무상'을 넣어 무상 출고로 등록한다.
-    note: outboundNoteFor_(userNote, isKeyFoundryRow_(row), isFreeNoteRow_(row))
+    note: outboundNoteFor_(baseNote, isKeyFoundryRow_(row), isFreeNoteRow_(row))
   });
   decrementStockQuantity_(site, itemId, qty, item);
   const requested = Number(row['요청수량']) || 0;
@@ -3223,11 +3251,12 @@ function stockOut_(body) {
   lock.waitLock(30000);
   try {
     const site = assertSite_(body.site);
-    const zone = assertZone_(site, body.zone);
     const qty = Number(body.quantity);
     if (!qty || qty <= 0) throw new Error('출고 수량은 0보다 커야 합니다.');
     const worker = assertManagerRole_(body.pin);
     const note = String(body.note || '').trim();
+    // 직접출고분의 출고 시트 라인(청주: 특이사항 라인 버튼 M11/M15). 요청 건 출고분은 shipPoRow_가 요청 행 라인을 쓴다.
+    const zone = outboundLineFor_(site, body.zone, note);
 
     const setName = String(body.setName || '').trim() ||
       (isSetItemName_(body.itemName) && !String(body.itemId || '').trim() ? String(body.itemName).trim() : '');
@@ -3426,7 +3455,7 @@ function stockOutByOrder_(body) {
   lock.waitLock(30000);
   try {
     const site = assertSite_(body.site);
-    const zone = assertZone_(site, body.zone);
+    const zone = outboundLineFor_(site, body.zone, '');
     const worker = assertManagerRole_(body.pin);
     const orderNo = String(body.orderNo || '').trim();
     if (!orderNo) throw new Error('라인구매번호가 없습니다.');
