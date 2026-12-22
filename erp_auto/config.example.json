@@ -5,6 +5,7 @@
   "pc_name": "이천PC",
   "api_url": "여기에 입력",
   "token": "여기에 입력",
+  "register_scope": "auto",
   "dry_run": true,
   "poll_seconds": 60,
   "heartbeat_seconds": 300,

@@ -499,7 +499,7 @@
       <div id="transfer-returnable-list" class="list"></div>
     </section>
 
-    <!-- 청구서 관리 (자재담당자/관리자 전용: 구매유형 지정 · ERP 청구서/긴급 등록) -->
+    <!-- 청구서 관리 (자재담당자/관리자 전용: 구매유형 지정 · 긴급 등록 · 실패 건 다시 등록. 일반 건은 청구서등록 실행 시 자동 등록) -->
     <section id="view-erp" class="view hidden">
       <div class="view-header">
         <h2>청구서 관리</h2>
@@ -507,6 +507,7 @@
       </div>
       <div id="erp-site-tabs" class="erp-site-tabs hidden"></div>
       <div id="erp-bot-status" class="erp-bot-status"></div>
+      <div class="erp-auto-notice">판정된 구매 건은 청구서등록 실행 시 자동 등록됩니다</div>
       <div class="erp-filters">
         <select id="erp-state-filter" class="select">
           <option value="">유형상태 전체</option>
@@ -702,7 +703,6 @@
     <div id="erp-footer-warn" class="erp-footer-warn hidden"></div>
     <div class="erp-footer-actions">
       <button type="button" id="erp-save-btn" class="btn btn-secondary">유형 저장</button>
-      <button type="button" id="erp-register-btn" class="btn btn-primary">청구서 등록</button>
       <button type="button" id="erp-urgent-btn" class="btn btn-danger">긴급 등록</button>
     </div>
   </div>

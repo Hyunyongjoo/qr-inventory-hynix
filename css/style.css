@@ -952,6 +952,11 @@ html, body {
 .erp-bot-status:empty { display: none; }
 .erp-bot-status.is-offline { border-color: var(--danger); }
 .erp-bot-item { color: var(--text); }
+.erp-auto-notice {
+  font-size: 13px; padding: 8px 12px; margin-bottom: 10px;
+  border-radius: var(--radius); background: var(--surface); border: 1px dashed var(--teal); color: var(--teal);
+}
+.erp-retry-row { display: flex; justify-content: flex-end; margin-top: 8px; }
 .erp-bot-item.is-offline { color: var(--danger); font-weight: 600; }
 .erp-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .erp-filters .select { flex: 1 1 140px; width: auto; margin-bottom: 0; }

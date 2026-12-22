@@ -1529,12 +1529,14 @@ function erpRequestList_(requestedSite, pin) {
 
 /**
  * 청구서 관리 화면의 버튼 3개.
- * body: { site, pin, mode: 'save'|'register'|'urgent', items: [{rowIndex, itemId}], typeCode?, vars? }
+ * body: { site, pin, mode: 'save'|'register'|'urgent'|'retry', items: [{rowIndex, itemId}], typeCode?, vars? }
  *  - typeCode가 있으면 선택한 모든 행에 그 유형을, 없으면 각 행의 현재(제안/확정) 유형을 쓴다.
  *  - vars가 있으면(객체) 그 유형의 입력 변수만 골라 명칭변수에 저장하고, 없으면 각 행의 기존 값을 유지한다.
  *  - save    : 유형상태=확정, 명칭변수 저장 (ERP상태 그대로)
  *  - register: + ERP상태=대기, 긴급=빈값
  *  - urgent  : + ERP상태=대기, 긴급=Y
+ *  - retry   : ERP상태 '실패' 행만. ERP상태를 빈칸으로 되돌려 다음 청구서등록 실행(scope=auto) 때 자동 대상이 되게 한다.
+ * 화면은 2026-12 자동 등록 전환 후 save / urgent / retry만 쓴다(register는 예전 화면 호환용으로 남겨 둠).
  */
 function erpUpdateRequests_(body) {
   const lock = scriptLock_();
@@ -1545,9 +1547,10 @@ function erpUpdateRequests_(body) {
     const site = resolveErpSite_(access, body.site);
     if (String(body.site || '').trim() !== site) throw new Error('사이트가 바뀌었습니다. 목록을 새로고침하세요.');
     const mode = String(body.mode || '');
-    if (['save', 'register', 'urgent'].indexOf(mode) === -1) throw new Error('올바르지 않은 처리 방식입니다.');
+    if (['save', 'register', 'urgent', 'retry'].indexOf(mode) === -1) throw new Error('올바르지 않은 처리 방식입니다.');
     const items = Array.isArray(body.items) ? body.items : [];
     if (!items.length) throw new Error('선택한 행이 없습니다.');
+    if (mode === 'retry') return erpRetryFailed_(access, site, items);
 
     const typeCode = String(body.typeCode || '').trim();
     const forcedType = typeCode ? findPurchaseType_(site, typeCode) : null;
@@ -1668,6 +1671,32 @@ function erpUpdateRequests_(body) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// [다시 등록]: 실패 행의 ERP상태를 빈칸으로 되돌린다(다음 청구서등록 실행 때 자동 대상). 잠금은 호출한 쪽(erpUpdateRequests_)이 잡는다.
+function erpRetryFailed_(access, site, items) {
+  const sheet = sheet_(poInSheetName_(site));
+  const heads = headers_(sheet);
+  const byRow = {};
+  readAll_(sheet).forEach(r => { byRow[r._row] = r; });
+  const handler = access.user.name + ' ' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+  const updates = {};
+  const touched = [];
+  items.forEach(it => {
+    const r = byRow[Number(it.rowIndex)];
+    if (!r || normalizeMaterialCode_(r['자재코드']) !== normalizeMaterialCode_(it.itemId)) {
+      throw new Error('요청을 찾을 수 없습니다(시트가 바뀌었을 수 있습니다). 목록을 새로고침하세요.');
+    }
+    if (erpStatusOf_(r) !== ERP_STATUS.FAILED) throw new Error('ERP 실패 행만 다시 등록할 수 있습니다: ' + erpRowLabel_(r));
+    // 긴급(Y)은 그대로 둔다. ERP메시지는 지워 화면에서 실패 사유가 사라지게 한다.
+    const u = { 'ERP상태': '', 'ERP명칭': '', 'ERP메시지': '', 'ERP처리일시': '', '배치ID': '', '처리자': handler };
+    updates[r._row] = u;
+    Object.keys(u).forEach(k => { r[k] = u[k]; });
+    touched.push(r);
+  });
+  writeErpUpdates_(sheet, heads, updates);
+  const viewDefault = defaultPurchaseType_(site);
+  return { count: touched.length, mode: 'retry', rows: touched.map(r => erpRowToView_(r, viewDefault)), bot: erpBotStatus_(site) };
 }
 
 /**
@@ -1905,13 +1934,174 @@ function setupHolidaySheetFromMenu() {
 // ------------------------- ERP 자동등록 PC API -------------------------
 
 /**
- * GET ?action=pending&token=...&scope=urgent|all&sites=이천,청주&pc=이천PC
+ * pending 공통: 시트 행(rows, 제자리 변경)으로 이번에 가져갈 묶음을 계산한다. 시트 쓰기는 하지 않고 updates로 돌려준다.
+ *  1) 등록중인데 20분 넘게 결과가 없는 행 → 대기
+ *  2) scope=auto면 판정된 구매 건(빈칸)을 대기로 올림(erpAutoPromote_) / 준비가 안 된 행은 실패
+ *  3) 대기 행을 erpBatchGroupKey_로 묶음(긴급 먼저)
+ * 반환 { updates: {행번호: {열: 값}}, groups: {key: [행]}, order: [key], failed: [{row, label, message}], skipped: {사유: 건수} }
+ */
+function erpCollectPendingGroups_(site, rows, scope, now) {
+  const updates = {};
+  const failed = [];
+  const skipped = {};
+  // 등록중인데 20분 넘게 결과가 없는 행은 대기로 되돌린다. 배치ID는 남겨 두어, 늦게 도착한
+  // 결과도 다시 가져가기 전까지는 받아들인다(중복 등록 방지).
+  rows.forEach(r => {
+    if (erpStatusOf_(r) !== ERP_STATUS.RUNNING) return;
+    const t = toTimeMs_(r['ERP처리일시']);
+    if (t && now - t <= ERP_STALE_MS) return;
+    updates[r._row] = { 'ERP상태': ERP_STATUS.WAITING, 'ERP메시지': '20분 동안 결과가 없어 대기로 되돌림' };
+    r['ERP상태'] = ERP_STATUS.WAITING;
+  });
+
+  if (scope === 'auto') erpAutoPromote_(site, rows, now, updates, failed, skipped);
+
+  const waiting = rows.filter(r => erpStatusOf_(r) === ERP_STATUS.WAITING && (scope !== 'urgent' || isErpUrgentRow_(r)));
+  // 같은 버튼 클릭(처리자 = 이름 + 처리 시각) + 같은 유형코드끼리 한 배치. 긴급은 일반과 섞지 않는다.
+  // 라인분리=Y 유형은 라인별로 배치를 더 나눈다. 자동 대상 행은 처리자가 같은 '자동등록 …'이라 유형별로 묶인다.
+  // 라인분리 유형인데 라인 값이 없는 대기 행(등록 차단 전에 대기가 된 행)은 가져가지 않고 실패로 돌린다.
+  const groups = {};
+  const order = [];
+  waiting.forEach(r => {
+    if (isMissingSplitLine_(findPurchaseType_(site, String(r['구매유형코드'] || '')), r)) {
+      updates[r._row] = Object.assign(updates[r._row] || {}, { 'ERP상태': ERP_STATUS.FAILED, 'ERP메시지': ERP_NO_LINE_MESSAGE });
+      r['ERP상태'] = ERP_STATUS.FAILED;
+      failed.push({ row: r._row, label: erpRowLabel_(r), message: ERP_NO_LINE_MESSAGE });
+      return;
+    }
+    const key = erpBatchGroupKey_(site, r);
+    if (!groups[key]) { groups[key] = []; order.push(key); }
+    groups[key].push(r);
+  });
+  order.sort((a, b) => {
+    if (a[0] !== b[0]) return a[0] === 'U' ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  return { updates, groups, order, failed, skipped };
+}
+
+function erpRowLabel_(r) {
+  return (r['자재명'] || r['자재코드'] || '') + ' (' + r._row + '행)';
+}
+
+// 자동 대상 처리자 표시(같은 pending 호출에서 올린 행은 같은 값 → 유형별로 한 배치).
+const ERP_AUTO_HANDLER_PREFIX = '자동등록 ';
+
+/**
+ * scope=auto: 청구서 관리에서 버튼을 누르지 않아도 판정된 구매 건을 바로 '대기'로 올린다(rows 제자리 변경, updates에 기록).
+ * 대상: ERP상태 빈칸 + 구매대기(재고사용 X = [구매필요], 또는 [출고+보충]) + 구매요청번호 공란 + 구매유형코드 있음.
+ *   (computeInboundStatus_ '구매대기'라 [출고만](재고사용 O), 판정 전, 환경안전 취합대기, 취소는 빠진다.)
+ *   유형상태 '확인필요' 행은 자재관리자가 유형을 고르기 전이라 건너뛴다.
+ * 준비가 안 된 행(유형 없음·미사용·조건 미완성, 임시 자재코드, 라인분리 유형인데 라인 없음)은 '실패' + 사유로 남긴다
+ *   → 청구서 관리에서 원인을 고친 뒤 [다시 등록].
+ * 환경안전 취합 건은 같은 취합번호의 행이 모두 준비됐을 때만 함께 올린다(취합번호 하나 = 청구서 1건).
+ * 긴급: 긴급=Y(긴급 등록 버튼) 또는 특이사항에 '긴급'이 있는 행(청구서 관리 화면의 긴급 표시와 같음) → 긴급 배치.
+ */
+function erpAutoPromote_(site, rows, now, updates, failed, skipped) {
+  const skip = reason => { skipped[reason] = (skipped[reason] || 0) + 1; };
+  const handler = ERP_AUTO_HANDLER_PREFIX + Utilities.formatDate(new Date(now), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+  const ready = [];
+  const blockedCollect = {};
+  const fail = (r, message) => {
+    updates[r._row] = Object.assign(updates[r._row] || {}, {
+      'ERP상태': ERP_STATUS.FAILED, 'ERP메시지': message, 'ERP처리일시': new Date(now), '처리자': handler
+    });
+    r['ERP상태'] = ERP_STATUS.FAILED;
+    failed.push({ row: r._row, label: erpRowLabel_(r), message });
+  };
+  rows.forEach(r => {
+    if (erpStatusOf_(r) !== '') return;
+    if (isCancelledRow_(r) || !isErpCandidateRow_(r)) return;
+    if (String(r[PURCHASE_REQ_NO_COLUMN] || '').trim()) return;
+    const collectNo = String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+    const code = String(r['구매유형코드'] || '').trim();
+    if (!code || String(r['유형상태'] || '').trim() === TYPE_STATE.NEEDS_CHECK) {
+      skip(code ? '확인필요(유형 선택 필요)' : '구매유형 미지정(청구서 관리에서 유형 저장 필요)');
+      if (collectNo) blockedCollect[collectNo] = true;
+      return;
+    }
+    const type = findPurchaseType_(site, code);
+    let message = '';
+    if (!type) message = '구매유형 시트에 없는 유형(' + code + ') - 유형을 다시 고른 뒤 [다시 등록]';
+    else if (!type.enabled) message = '사용하지 않는 구매유형(' + code + ') - 유형을 바꾼 뒤 [다시 등록]';
+    else if (type.incomplete) message = type.code + ' 구매유형 조건 미완성(' + type.missing.join(', ') + ') - 구매유형 시트를 채운 뒤 [다시 등록]';
+    else if (isTempItemCode_(r['자재코드'])) message = '임시 자재코드(' + r['자재코드'] + ') - 실제 자재코드로 바꾼 뒤 [다시 등록]';
+    else if (isMissingSplitLine_(type, r)) message = ERP_NO_LINE_MESSAGE;
+    if (message) {
+      fail(r, message);
+      if (collectNo) blockedCollect[collectNo] = true;
+      return;
+    }
+    ready.push(r);
+  });
+  ready.forEach(r => {
+    const collectNo = String(r[ENV_COLLECT_NO_COLUMN] || '').trim();
+    if (collectNo && blockedCollect[collectNo]) {           // 취합의 다른 행이 준비될 때까지 기다린다
+      skip('환경안전 취합(' + collectNo + ')의 다른 행이 준비 안 됨');
+      return;
+    }
+    const u = {
+      'ERP상태': ERP_STATUS.WAITING,
+      '긴급': isErpUrgentRow_(r) || hasUrgentNote_(r) ? 'Y' : '',
+      'ERP명칭': '',
+      'ERP메시지': '',
+      'ERP처리일시': '',
+      '배치ID': '',
+      '처리자': handler
+    };
+    updates[r._row] = Object.assign(updates[r._row] || {}, u);
+    Object.keys(u).forEach(k => { r[k] = u[k]; });
+  });
+}
+
+// preview=1: 시트를 바꾸지 않고 이번에 올라갈 청구서(묶음)와 실패 처리될 행을 돌려준다(PC가 목록을 보여 주고 Enter로 진행).
+function erpPendingPreview_(sites, scope, now) {
+  const preview = [];
+  const failed = [];
+  const skipped = [];
+  sites.forEach(site => {
+    const rows = readAll_(sheet_(poInSheetName_(site)));
+    const res = erpCollectPendingGroups_(site, rows, scope, now);
+    res.failed.forEach(f => failed.push(Object.assign({ site }, f)));
+    Object.keys(res.skipped).forEach(reason => skipped.push({ site, reason, count: res.skipped[reason] }));
+    res.order.forEach(key => {
+      const groupRows = res.groups[key];
+      const code = String(groupRows[0]['구매유형코드'] || '').trim();
+      const type = findPurchaseType_(site, code);
+      let title = '';
+      try {
+        const vars = {};
+        groupRows.forEach(r => {
+          const v = parseErpVars_(r['명칭변수']);
+          Object.keys(v).forEach(k => { if (!vars[k] && v[k]) vars[k] = v[k]; });
+        });
+        title = type ? buildErpTitle(type, groupRows, vars, new Date(now), site) : '';
+      } catch (e) {
+        title = '(명칭 계산 실패: ' + (e && e.message || e) + ')';
+      }
+      preview.push({
+        site, type_code: code, type_name: type ? type.name : '', title,
+        row_count: groupRows.length, urgent: key[0] === 'U'
+      });
+    });
+  });
+  return { ok: true, scope, preview, failed, skipped, batches: [] };
+}
+
+/**
+ * GET ?action=pending&token=...&scope=auto|urgent|all&sites=이천,청주&pc=이천PC[&preview=1]
  * sites는 이천/청주/용인만(쉼표로 여러 개). 비었거나 그 밖의 값이면 {ok:false,error:'sites 설정 오류'}.
- * 처리할 건이 없으면 캐시 플래그만 보고 바로 {ok:true,batches:[]}를 돌려준다(시트 읽기 없음).
+ *  - urgent: ERP상태 '대기' + 긴급=Y 행만(부재중 대기모드). all: '대기' 행 전체.
+ *  - auto  : all + 청구서 관리에서 버튼을 누르지 않은 행도 자동 대상(erpAutoPromote_: 판정된 구매 건을 바로 '대기'로 올림).
+ * urgent/all은 처리할 건이 없으면 캐시 플래그만 보고 바로 {ok:true,batches:[]}를 돌려준다(시트 읽기 없음).
+ * auto는 빈칸 행을 봐야 하므로 늘 시트를 읽는다(청구서등록.bat 실행 때만 부른다).
+ * preview=1: 시트를 바꾸지 않고 올라갈 청구서 목록만 돌려준다
+ *   { ok, preview:[{site,type_code,type_name,title,row_count,urgent}], failed:[{site,row,label,message}], skipped:[{site,reason,count}] }.
  */
 function erpPending_(p) {
   if (!erpTokenOk_(p.token)) return { ok: false, error: 'unauthorized' };
-  const scope = p.scope === 'urgent' ? 'urgent' : 'all';
+  const scope = p.scope === 'urgent' ? 'urgent' : (p.scope === 'auto' ? 'auto' : 'all');
+  const preview = String(p.preview || '') === '1';
   const pc = String(p.pc || '').trim();
   // 요청한 사이트의 배치만 내려준다. sites가 비었거나 잘못되면(예: '전체') 아무 것도 가져가지 않는다.
   const sites = parseErpSitesStrict_(p.sites);
@@ -1920,20 +2110,23 @@ function erpPending_(p) {
     return { ok: false, error: 'sites 설정 오류' };
   }
   const now = Date.now();
+  if (preview) return erpPendingPreview_(sites, scope, now);
 
-  // 1) 빠른 경로: 요청한 사이트의 플래그가 모두 0이고, 20분 넘은 등록중 건도 없으면 즉시 응답.
-  const cache = CacheService.getScriptCache();
-  const keys = [];
-  sites.forEach(s => { keys.push(erpFlagKey_(scope, s), erpInflightKey_(s)); });
-  const flags = cache.getAll(keys);
-  const idle = sites.every(s => {
-    const flag = flags[erpFlagKey_(scope, s)];
-    const inflight = flags[erpInflightKey_(s)];
-    if (flag !== '0' || inflight === undefined || inflight === null) return false;
-    const t = Number(inflight) || 0;
-    return !t || now - t < ERP_STALE_MS;
-  });
-  if (idle) return { ok: true, batches: [] };
+  // 1) 빠른 경로(urgent/all): 요청한 사이트의 플래그가 모두 0이고, 20분 넘은 등록중 건도 없으면 즉시 응답.
+  if (scope !== 'auto') {
+    const cache = CacheService.getScriptCache();
+    const keys = [];
+    sites.forEach(s => { keys.push(erpFlagKey_(scope, s), erpInflightKey_(s)); });
+    const flags = cache.getAll(keys);
+    const idle = sites.every(s => {
+      const flag = flags[erpFlagKey_(scope, s)];
+      const inflight = flags[erpInflightKey_(s)];
+      if (flag !== '0' || inflight === undefined || inflight === null) return false;
+      const t = Number(inflight) || 0;
+      return !t || now - t < ERP_STALE_MS;
+    });
+    if (idle) return { ok: true, batches: [] };
+  }
 
   // 2) 느린 경로: 잠그고 대기 건을 배치로 묶어 등록중으로 바꾼다.
   const claimed = [];
@@ -1945,38 +2138,7 @@ function erpPending_(p) {
       const sheet = sheet_(poInSheetName_(site));
       const heads = headers_(sheet);
       const rows = readAll_(sheet);
-      const updates = {};
-
-      // 등록중인데 20분 넘게 결과가 없는 행은 대기로 되돌린다. 배치ID는 남겨 두어, 늦게 도착한
-      // 결과도 다시 가져가기 전까지는 받아들인다(중복 등록 방지).
-      rows.forEach(r => {
-        if (erpStatusOf_(r) !== ERP_STATUS.RUNNING) return;
-        const t = toTimeMs_(r['ERP처리일시']);
-        if (t && now - t <= ERP_STALE_MS) return;
-        updates[r._row] = { 'ERP상태': ERP_STATUS.WAITING, 'ERP메시지': '20분 동안 결과가 없어 대기로 되돌림' };
-        r['ERP상태'] = ERP_STATUS.WAITING;
-      });
-
-      const waiting = rows.filter(r => erpStatusOf_(r) === ERP_STATUS.WAITING && (scope === 'all' || isErpUrgentRow_(r)));
-      // 같은 버튼 클릭(처리자 = 이름 + 처리 시각) + 같은 유형코드끼리 한 배치. 긴급은 일반과 섞지 않는다.
-      // 라인분리=Y 유형은 라인별로 배치를 더 나눈다.
-      // 라인분리 유형인데 라인 값이 없는 대기 행(등록 차단 전에 대기가 된 행)은 가져가지 않고 실패로 돌린다.
-      const groups = {};
-      const order = [];
-      waiting.forEach(r => {
-        if (isMissingSplitLine_(findPurchaseType_(site, String(r['구매유형코드'] || '')), r)) {
-          updates[r._row] = Object.assign(updates[r._row] || {}, { 'ERP상태': ERP_STATUS.FAILED, 'ERP메시지': ERP_NO_LINE_MESSAGE });
-          r['ERP상태'] = ERP_STATUS.FAILED;
-          return;
-        }
-        const key = erpBatchGroupKey_(site, r);
-        if (!groups[key]) { groups[key] = []; order.push(key); }
-        groups[key].push(r);
-      });
-      order.sort((a, b) => {
-        if (a[0] !== b[0]) return a[0] === 'U' ? -1 : 1;
-        return a < b ? -1 : a > b ? 1 : 0;
-      });
+      const { updates, groups, order } = erpCollectPendingGroups_(site, rows, scope, now);
 
       order.forEach(key => {
         // 한 번에 최대 ERP_PENDING_MAX_BATCHES개. 나머지는 대기로 남아(플래그 1) 다음 요청에서 가져간다.

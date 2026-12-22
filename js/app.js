@@ -5163,8 +5163,9 @@
   }
 
   // ------------------------- 청구서 관리 (구매유형 · ERP 청구서/긴급 등록) -------------------------
-  // 자재담당자/관리자 전용. 구매대기(구매필요 확정) 건에 구매유형을 지정하고, 버튼을 눌렀을 때만
-  // ERP상태=대기로 바꾼다. 실제 ERP 등록은 사이트별 사무실 PC 프로그램이 가져가서 처리한다(Erp.gs).
+  // 자재담당자/관리자 전용. 구매대기(구매필요 확정) 건에 구매유형을 지정한다. 일반 건은 버튼 없이
+  // 사무실 PC의 청구서등록 실행 때 서버가 바로 대상으로 잡는다(Erp.gs pending scope=auto).
+  // [긴급 등록]은 ERP상태=대기+긴급(부재중 대기모드 PC가 바로 가져감), ERP 실패 행은 [다시 등록]으로 빈칸으로 되돌린다.
 
   // ------------------------- 환경안전 취합 -------------------------
   // [안전용품구매]로 들어온 요청(취합대기)을 자재별로 묶어 보여 주고, 고른 요청을 한 번에 [취합 구매 확정]한다.
@@ -5477,6 +5478,12 @@
         saveErpPurchaseNo(Number(prBtn.dataset.row));
         return;
       }
+      const retryBtn = e.target.closest('.erp-retry-btn');
+      if (retryBtn) {
+        e.preventDefault();
+        retryErpRow(Number(retryBtn.dataset.row));
+        return;
+      }
       const btn = e.target.closest('.erp-type-btn');
       if (!btn) return;
       e.preventDefault();
@@ -5505,7 +5512,6 @@
       renderErp();
     });
     $('#erp-save-btn').addEventListener('click', () => submitErp('save'));
-    $('#erp-register-btn').addEventListener('click', () => submitErp('register'));
     $('#erp-urgent-btn').addEventListener('click', () => submitErp('urgent'));
   }
 
@@ -5706,6 +5712,10 @@
         ? `<div class="erp-status erp-status-${statusCls}">${escapeHtml(r.erpStatus)}${r.urgent ? ' (긴급)' : ''}${statusDetail ? ' · ' + escapeHtml(statusDetail) : ''}${r.erpAt ? ` <span class="muted">${escapeHtml(r.erpAt)}</span>` : ''}</div>`
         : '';
       const prHtml = r.erpStatus === '완료' ? erpPurchaseNoHtml(r) : '';
+      // ERP 실패 행: 원인을 고친 뒤 [다시 등록] → ERP상태 빈칸(다음 청구서등록 실행 때 자동 대상).
+      const retryHtml = pendingTab && r.erpStatus === '실패'
+        ? `<div class="erp-retry-row"><button type="button" class="btn btn-secondary btn-small erp-retry-btn" data-row="${r.rowIndex}">다시 등록</button></div>`
+        : '';
       const notes = [r.note1, r.note2].filter(Boolean).join(' / ');
       const checked = state.erp.selected.has(r.rowIndex);
       return `
@@ -5720,9 +5730,32 @@
           <div class="erp-row-type">${typeHtml} ${typeChip}${incompleteChip}${reasonText}</div>
           ${statusChip}
           ${prHtml}
+          ${retryHtml}
         </div>
       `;
     }).join('');
+  }
+
+  // [다시 등록]: ERP 실패 행의 ERP상태를 빈칸으로 되돌린다(서버 mode 'retry'). 다음 청구서등록 실행 때 자동으로 올라간다.
+  async function retryErpRow(rowIndex) {
+    if (state.erp.busy || !state.erp.data) return;
+    const row = state.erp.data.rows.find((r) => r.rowIndex === rowIndex);
+    if (!row || row.erpStatus !== '실패') return;
+    const site = state.erp.site;
+    state.erp.busy = true;
+    state.erp.loadSeq++;
+    try {
+      await Api.post('erpUpdateRequests', {
+        site, pin: state.user.pin, mode: 'retry', items: [{ rowIndex: row.rowIndex, itemId: row.itemId }]
+      });
+      toast('다시 등록 대상으로 되돌렸습니다. 다음 청구서등록 실행 때 등록됩니다.', 'success');
+      state.erp.selected.delete(rowIndex);
+    } catch (err) {
+      toast(err.message || '처리 중 오류가 발생했습니다.', 'error');
+    } finally {
+      state.erp.busy = false;
+    }
+    if (state.erp.site === site) await loadErpList();
   }
 
   // 완료 행의 구매요청번호. 비어 있으면 노란색 경고 + 직접 입력칸(같은 배치ID 행 전체에 기록).
@@ -5949,7 +5982,6 @@
     warn.classList.toggle('hidden', !block);
     warn.textContent = block;
     $('#erp-save-btn').disabled = state.erp.busy;
-    $('#erp-register-btn').disabled = state.erp.busy || !!block;
     $('#erp-urgent-btn').disabled = state.erp.busy || !!block;
 
     // 하단 고정 패널에 목록 끝이 가려지지 않게 스크롤 여백을 패널 높이만큼 늘린다.
@@ -5982,7 +6014,6 @@
           <p class="erp-confirm-main">${escapeHtml(site)} / ${escapeHtml(typeLabel)} / ${rows.length}품목 / ${mode === 'urgent' ? '긴급 — ' : ''}즉시 ERP 등록합니다</p>
           ${title ? `<p class="muted">명칭 미리보기: ${escapeHtml(title)}</p>` : ''}
           ${reason ? `<p class="muted">기타요청사유: ${escapeHtml(reason)}</p>` : ''}
-          ${mode === 'register' ? '<p class="muted">사무실 PC에서 등록 프로그램을 실행하면 등록됩니다.</p>' : ''}
           ${botLine}
           <div class="modal-actions">
             <button class="btn btn-secondary" id="erp-confirm-cancel">취소</button>

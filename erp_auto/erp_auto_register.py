@@ -19,7 +19,10 @@ ERP 구매요청서 자동등록 - 사무실 PC 자동등록 프로그램
 전부 무료: Python, Selenium(Selenium Manager가 크롬드라이버 자동 준비), 크롬.
 
 실행 방식 2가지
-  - ERP자동등록.exe            : 자리에서 1회 실행. 대기 중인 일반+긴급 청구서 전부 등록 후 종료
+  - ERP자동등록.exe            : 자리에서 1회 실행(청구서등록.bat). 올라갈 청구서 목록을 보여 주고 Enter로 진행.
+                                 config register_scope(기본 "auto"): 판정된 구매 건(청구서 관리에서 버튼을
+                                 누르지 않은 건 포함)을 서버가 바로 청구서로 묶어 넘겨준다. "all"이면 예전처럼
+                                 청구서 관리에서 '대기'로 올린 건만.
   - ERP자동등록.exe --watch    : 자리 비울 때 켜두기. 긴급 건만 1분마다 확인해서 등록
                                  (부재중_대기모드.bat)
 
@@ -52,7 +55,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 # ---------------------------------------------------------------- 설정
-VERSION = "2026-12-03 v33a (출고: 등록 화면 주소로 찾기, 미사용 자재 출고 허용)"
+VERSION = "2026-12-22 v34h (하이닉스: 청구서 자동 대상(register_scope auto), 목록 확인 후 진행)"
 BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 try:
     CFG = json.loads((BASE_DIR / "config.json").read_text(encoding="utf-8-sig"))
@@ -107,6 +110,26 @@ log = logging.getLogger("erp")
 
 
 # ---------------------------------------------------------------- API
+# 청구서등록.bat(일반 실행) 때 쓸 pending scope. auto = 판정된 구매 건을 서버가 바로 대상으로 잡음(기본),
+# all = 청구서 관리에서 '대기'로 올린 건만(예전 방식). --watch는 늘 urgent.
+REGISTER_SCOPE = str(CFG.get("register_scope", "auto") or "auto").strip().lower()
+if REGISTER_SCOPE not in ("auto", "all", "urgent"):
+    REGISTER_SCOPE = "auto"
+
+
+def api_get_preview(scope):
+    """시트를 바꾸지 않고 이번에 올라갈 청구서 목록만 받는다(pending preview=1)."""
+    params = {"action": "pending", "token": TOKEN, "scope": scope, "preview": "1",
+              "sites": ",".join(SITES), "pc": PC_NAME}
+    r = requests.get(API_URL, params=params, timeout=90)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"API 오류: {data}")
+    data["preview"] = [g for g in data.get("preview", []) if g.get("site") in SITES]
+    return data
+
+
 def api_get_pending(scope="urgent"):
     params = {"action": "pending", "token": TOKEN, "scope": scope,
               "sites": ",".join(SITES), "pc": PC_NAME}
@@ -1904,8 +1927,8 @@ def process(drv, b):
 
 
 def run_once():
-    """관리자가 자리에서 실행: 대기 중인 일반+긴급 청구서를 모두 등록하고 종료."""
-    print(f"ERP 자동등록 프로그램 버전: {VERSION}")
+    """관리자가 자리에서 실행(청구서등록.bat): 올라갈 청구서 목록을 보여 주고, Enter를 누르면 모두 등록하고 종료."""
+    print(f"ERP 자동등록 프로그램 버전: {VERSION}  [청구서 등록 / 사이트: {', '.join(SITES)} / 대상: {REGISTER_SCOPE}]")
     try:
         drv = connect_chrome()
     except WebDriverException:
@@ -1920,10 +1943,43 @@ def run_once():
         if not (switch_to_erp_tab(drv) and is_logged_in(drv)):
             print("ERP 로그인 상태를 확인할 수 없어 종료합니다.")
             return
-    # 서버가 한 번에 몇 건씩만 넘겨줄 수 있으므로, 더 없을 때까지 반복해서 받음
+    # 1) 올라갈 청구서 목록 확인(시트는 아직 그대로)
+    pv = api_get_preview(REGISTER_SCOPE)
+    groups = pv.get("preview", [])
+    failed = [f for f in pv.get("failed", []) if f.get("site") in SITES]
+    skipped = [k for k in pv.get("skipped", []) if k.get("site") in SITES]
+    if failed:
+        print(f"\n실패로 표시될 행 {len(failed)}건 (청구서 관리에서 원인을 고친 뒤 [다시 등록]):")
+        for f in failed:
+            print(f"  {f.get('site')} {f.get('label')}: {f.get('message')}")
+    if skipped:
+        print("\n이번에 제외되는 행:")
+        for k in skipped:
+            print(f"  {k.get('site')} {k.get('reason')}: {k.get('count')}건")
+    if not groups:
+        if failed and REGISTER_SCOPE == "auto":
+            ans = input("\n등록할 청구서는 없습니다. 위 행을 실패로 표시하려면 Enter, 그만두려면 n 입력 >> ").strip().lower()
+            if ans != "n":
+                api_get_pending(REGISTER_SCOPE)
+                print("실패로 표시했습니다.")
+        else:
+            print("\n등록할 청구서가 없습니다.")
+        return
+    print("\n등록할 청구서:")
+    for g in groups:
+        urgent = " [긴급]" if g.get("urgent") else ""
+        print(f"  {g.get('site')} {g.get('type_code')} {g.get('type_name')}{urgent}  {g.get('row_count')}건  -> {g.get('title')}")
+    if DRY_RUN:
+        print("\n[테스트 모드] 저장 직전까지만 진행하고 시트에는 '실패'로 남깁니다.")
+    ans = input(f"\n청구서 {len(groups)}건을 등록합니다. 진행하려면 Enter, 그만두려면 n 입력 >> ").strip().lower()
+    if ans == "n":
+        print("취소했습니다.")
+        return
+
+    # 2) 서버가 한 번에 몇 건씩만 넘겨줄 수 있으므로, 더 없을 때까지 반복해서 받음
     batches, seen = [], set()
     for _ in range(CFG.get("max_fetch_rounds", 20)):
-        got = [b for b in api_get_pending("all") if b["batch_id"] not in seen]
+        got = [b for b in api_get_pending(REGISTER_SCOPE) if b["batch_id"] not in seen]
         if not got:
             break
         for b in got:
