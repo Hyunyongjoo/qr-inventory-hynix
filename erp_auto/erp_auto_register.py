@@ -1231,8 +1231,11 @@ def extract_codes(drv):
 # ================================================================ 긴급 건 결재상신 (구매요청서 등록 목록 -> 그룹웨어 결재창)
 APPROVAL_ON = CFG.get("approval_enabled", True)            # 긴급 건 결재상신 사용
 APPROVAL_TEST = CFG.get("approval_test_mode", True)        # True: 결재상신 버튼 직전에서 멈춤 (결재창을 열어 둠)
-# TODO(인터뷰): 하이닉스 사이트별 결재라인 이름. 지금은 임시로 "[개인] 구매".
-APPROVAL_LINES = {"이천": "[개인] 구매", "청주": "[개인] 구매", "용인": "[개인] 구매"}
+# 사이트별 결재라인. "기본" = 결재창을 열면 작성자 위에 팀장이 기본 결재자로 들어가 있으므로(하이닉스 이천·청주)
+# 결재라인을 불러오지 않고 바로 상신한다. 다른 값이면 그 이름의 결재라인을 '결재라인불러오기'로 적용한 뒤 상신한다
+# (config.json approval_lines로 사이트별로 바꿀 수 있다. 예: {"청주": "[개인] 구매"}).
+APPROVAL_DEFAULT_LINE = "기본"
+APPROVAL_LINES = {"이천": APPROVAL_DEFAULT_LINE, "청주": APPROVAL_DEFAULT_LINE, "용인": APPROVAL_DEFAULT_LINE}
 APPROVAL_LINES.update(CFG.get("approval_lines", {}))
 GW_HOST = CFG.get("groupware_host", "ekp.unisem.co.kr")
 
@@ -1254,10 +1257,59 @@ def _wait_new_window(drv, before, part, timeout=25):
     return None
 
 
+def _apply_approval_line(drv, gw, line_name):
+    """결재창(gw)에서 '결재라인불러오기' -> 결재라인명이 같은 줄 선택 -> '결재라인 사용'.
+    하이닉스는 지금 '기본'(불러오기 없음)을 쓰지만, 결재라인을 지정할 때를 위해 남겨 둔다."""
+    drv.switch_to.window(gw)
+    # '결재라인불러오기' -> 결재라인 창
+    before = set(drv.window_handles)
+    load = find(drv, By.XPATH, xp_text("결재라인불러오기"), 20)
+    # 실제 클릭(사람이 누른 것과 같음)이어야 크롬 팝업 차단에 걸리지 않음
+    drv.execute_script("arguments[0].scrollIntoView({block:'center'});", load)
+    try:
+        load.click()
+    except WebDriverException:
+        drv.execute_script("arguments[0].click();", load)
+    lw = _wait_new_window(drv, before, "LineR2", 20)
+    if not lw:
+        raise RuntimeError("결재라인 창이 뜨지 않음 - ERP 전용 크롬의 팝업 차단을 확인하세요 "
+                           "(새 ERP전용크롬.bat 으로 다시 열기)")
+    time.sleep(1.5)
+
+    # 결재라인명이 정확히 같은 줄 클릭 -> '결재라인 사용'
+    want = _norm_text(line_name)
+    find(drv, By.ID, "lineData", 15, allow_hidden=True)          # 결재라인 목록이 있는 프레임으로 이동
+    info = drv.execute_script("""
+        var want = arguments[0], hits = [];
+        document.querySelectorAll('#lineData tr[id^="lineviewTr"]').forEach(function(tr){
+            var tds = tr.querySelectorAll('td');
+            if (tds.length < 2) return;
+            var nm = (tds[1].textContent || '').replace(/[\\s\\u00a0]/g, '');
+            if (nm === want) hits.push([tr.id, (tds[0].textContent||'').trim(), (tds[1].textContent||'').trim()]);
+        });
+        return hits;""", want)
+    if len(info) != 1:
+        raise RuntimeError(f"결재라인 '{line_name}' 줄이 {len(info)}개라 상신하지 않음")
+    row_id, line_no, shown = info[0]
+    drv.execute_script("document.getElementById(arguments[0]).click();", row_id)
+    log.info("결재라인 선택: %s (%s)", shown, line_no)
+    time.sleep(2.0)                                              # 아래쪽 결재자 목록이 새로 불러와질 시간
+    drv.switch_to.window(lw)
+    use = find(drv, By.XPATH, xp_text("결재라인 사용"), 10)
+    drv.execute_script("arguments[0].click();", use)
+    msg = accept_alerts(drv, 2)
+    end = time.time() + 10
+    while time.time() < end and lw in drv.window_handles:
+        time.sleep(0.3)
+    if lw in drv.window_handles:
+        raise RuntimeError(f"결재라인 사용 후 창이 닫히지 않음 {msg}".strip())
+
+
 def submit_approval(drv, b):
-    """긴급 건: 목록에서 방금 등록한 건 선택 -> 결재상신 -> 결재라인 불러오기 -> 사이트 결재라인 선택 -> 상신."""
+    """긴급 건: 목록에서 방금 등록한 건 선택 -> 결재상신 -> (결재라인이 '기본'이 아니면 결재라인 불러오기·선택)
+    -> 결재자 확인 -> 상신."""
     pr = b.get("_pr", "")
-    line_name = APPROVAL_LINES.get(b["site"], "")
+    line_name = str(APPROVAL_LINES.get(b["site"], "") or "").strip()
     if not pr:
         raise RuntimeError("구매요청번호를 확인하지 못해 결재상신하지 않음")
     if not line_name:
@@ -1301,55 +1353,25 @@ def submit_approval(drv, b):
         raise RuntimeError(f"결재창이 뜨지 않음 - ERP 전용 크롬의 팝업 차단을 확인하세요 {('(' + msg + ')') if msg else ''}".strip())
     time.sleep(2)
 
-    # 3) '결재라인불러오기' -> 결재라인 창
-    before = set(drv.window_handles)
-    load = find(drv, By.XPATH, xp_text("결재라인불러오기"), 20)
-    # 실제 클릭(사람이 누른 것과 같음)이어야 크롬 팝업 차단에 걸리지 않음
-    drv.execute_script("arguments[0].scrollIntoView({block:'center'});", load)
-    try:
-        load.click()
-    except WebDriverException:
-        drv.execute_script("arguments[0].click();", load)
-    lw = _wait_new_window(drv, before, "LineR2", 20)
-    if not lw:
-        raise RuntimeError("결재라인 창이 뜨지 않음 - ERP 전용 크롬의 팝업 차단을 확인하세요 "
-                           "(새 ERP전용크롬.bat 으로 다시 열기)")
-    time.sleep(1.5)
+    # 3) 결재라인: '기본'이면 팀장이 이미 결재자로 들어가 있으므로 불러오지 않는다
+    use_default = _norm_text(line_name) == _norm_text(APPROVAL_DEFAULT_LINE)
+    if not use_default:
+        _apply_approval_line(drv, gw, line_name)
 
-    # 4) 결재라인명이 정확히 같은 줄 클릭 -> '결재라인 사용'
-    want = _norm_text(line_name)
-    find(drv, By.ID, "lineData", 15, allow_hidden=True)          # 결재라인 목록이 있는 프레임으로 이동
-    info = drv.execute_script("""
-        var want = arguments[0], hits = [];
-        document.querySelectorAll('#lineData tr[id^="lineviewTr"]').forEach(function(tr){
-            var tds = tr.querySelectorAll('td');
-            if (tds.length < 2) return;
-            var nm = (tds[1].textContent || '').replace(/[\\s\\u00a0]/g, '');
-            if (nm === want) hits.push([tr.id, (tds[0].textContent||'').trim(), (tds[1].textContent||'').trim()]);
-        });
-        return hits;""", want)
-    if len(info) != 1:
-        raise RuntimeError(f"결재라인 '{line_name}' 줄이 {len(info)}개라 상신하지 않음")
-    row_id, line_no, shown = info[0]
-    drv.execute_script("document.getElementById(arguments[0]).click();", row_id)
-    log.info("결재라인 선택: %s (%s)", shown, line_no)
-    time.sleep(2.0)                                              # 아래쪽 결재자 목록이 새로 불러와질 시간
-    drv.switch_to.window(lw)
-    use = find(drv, By.XPATH, xp_text("결재라인 사용"), 10)
-    drv.execute_script("arguments[0].click();", use)
-    msg = accept_alerts(drv, 2)
-    end = time.time() + 10
-    while time.time() < end and lw in drv.window_handles:
-        time.sleep(0.3)
-    if lw in drv.window_handles:
-        raise RuntimeError(f"결재라인 사용 후 창이 닫히지 않음 {msg}".strip())
-
-    # 5) 결재창에서 결재자가 들어갔는지 확인 후 '결재상신'
+    # 4) 결재창에서 결재자(SignList)가 들어갔는지 확인 후 '결재상신'
     drv.switch_to.window(gw)
-    find(drv, By.XPATH, xp_text("결재상신"), 10)
-    sign = drv.execute_script("return (document.d_form && document.d_form.SignList) ? document.d_form.SignList.value : '';") or ""
+    find(drv, By.XPATH, xp_text("결재상신"), 15)
+    sign = ""
+    end = time.time() + 10                                       # 기본 결재자가 채워질 시간
+    while time.time() < end:
+        sign = drv.execute_script("return (document.d_form && document.d_form.SignList) ? document.d_form.SignList.value : '';") or ""
+        if sign.strip():
+            break
+        time.sleep(0.5)
     if not sign.strip():
-        raise RuntimeError("결재라인을 적용했지만 결재자가 비어 있음")
+        raise RuntimeError("결재자가 비어 있음 - " + ("기본 결재자(팀장)가 들어가 있지 않아 상신하지 않음" if use_default
+                                                  else f"결재라인 '{line_name}'을 적용했지만 상신하지 않음"))
+    log.info("결재자 확인(%s): %s", "기본" if use_default else line_name, sign.strip()[:200])
     if APPROVAL_TEST:
         log.info("[결재 테스트 모드] 결재상신 버튼 직전에서 멈춤 - 결재창을 확인한 뒤 '창닫기'로 닫으세요")
         drv.switch_to.window(erp_win)

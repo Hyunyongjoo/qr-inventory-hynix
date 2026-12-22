@@ -51,6 +51,11 @@
     "원인부서": "하이닉스"
   },
   "popup_search_button": "조회",
+  "approval_lines": {
+    "이천": "기본",
+    "청주": "기본",
+    "용인": "기본"
+  },
   "default_request_reason": "고객사 AS간 필요한 파트 구매 요청 건 입니다.",
   "request_reason_by_type": {},
   "fail_words": [

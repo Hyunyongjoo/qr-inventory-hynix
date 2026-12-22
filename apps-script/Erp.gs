@@ -41,7 +41,8 @@ const ERP_REASON_SAME_AS_TITLE = '명칭과 동일';
 // 긴급 등록 배치는 기타요청사유 끝에 이 문구를 붙인다(명칭은 그대로).
 const ERP_URGENT_REASON_SUFFIX = ' 긴급요망';
 // TODO(인터뷰): 하이닉스 긴급 건 명칭 표기([긴급] 접두어를 명칭에 붙이는지) 확인 후 반영. 지금은 기타요청사유 끝 '긴급요망'만 붙인다.
-// TODO(인터뷰): ERP 결재라인(하이닉스 사이트별) 확인 후 PC 프로그램 설정에 반영.
+// 결재라인: 이천·청주는 결재창에 팀장이 기본 결재자로 들어가 있어 PC 프로그램은 불러오기 없이 바로 상신한다
+// (erp_auto approval_lines 기본값 "기본"; 결재라인을 지정할 때만 config.json approval_lines에 이름을 넣는다).
 
 // 구매유형 자동 제안 규칙 시트. 시트를 고치면 코드 수정 없이 반영된다(10분 캐시, 편집 시 onEdit가 캐시 삭제).
 const PROPOSAL_RULE_SHEET_NAME = '유형제안규칙';
