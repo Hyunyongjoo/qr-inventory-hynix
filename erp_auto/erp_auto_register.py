@@ -424,10 +424,13 @@ POPUP_SELECT_BTN = CFG.get("popup_select_button", "선택")
 
 def _search_in_popup(drv, label, value, cell_xp):
     """검색칸이 있는 선택 팝업(예: 부서조회): 검색어 입력 -> '조회' -> 목록에서 다시 찾기. 못 찾으면 None.
-    검색어는 찾을 값 자체(예: SP단지, Foundry팀). 못 찾으면 앞 2글자로 한 번 더 검색."""
-    keywords = [value]
-    if len(value) > 2:
-        keywords.append(value[:2])
+    검색어 순서: config의 popup_search_words[항목](예: 원인부서 -> 하이닉스) -> 찾을 값 자체 -> 앞 2글자.
+    목록에서 고르는 값은 검색어와 상관없이 value 그대로."""
+    keywords = []
+    word = str((CFG.get("popup_search_words") or {}).get(label) or "").strip()
+    for k in (word, value, value[:2] if len(value) > 2 else ""):
+        if k and k not in keywords:
+            keywords.append(k)
     for keyword in keywords:
         try:
             find(drv, By.XPATH, xp_text(POPUP_SELECT_BTN), 3)      # 팝업 목록이 있는 프레임으로 이동

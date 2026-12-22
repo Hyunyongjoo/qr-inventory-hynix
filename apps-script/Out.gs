@@ -32,17 +32,18 @@ const OUT_FREE = '무상';
 
 const OUT_COND_SHEET_NAME = '출고조건';
 const OUT_COND_HEADERS = ['사이트', '유무상', '명칭템플릿', '추가명칭템플릿', '출고장소', '용도', '설비종류', '출고창고', '출고사유'];
-// 하이닉스는 라인 구분이 없어 명칭에 {라인}을 쓰지 않고, 출고장소는 '고정:XX' 한 값을 쓴다(출고라인 시트는 쓰지 않음).
-// 출고장소 'M14,M16'처럼 쉼표가 있어도 쪼개지 않고 ERP 부서명 그대로 한 값으로 넘긴다(buildOutGroups_ 참고).
+// 하이닉스는 명칭 템플릿에 {라인}을 쓰지 않고, 출고장소는 '고정:XX' 한 값(사이트명)을 쓴다(출고라인 시트는 쓰지 않음).
+// 청주는 출고 시트 '라인'(M11/M15)으로 청구서를 나누고 명칭 끝에 (라인)을 붙인다(buildOutGroups_ 참고).
+// 이전 시드의 'M14,M16' / 'M11 S'는 ERP 부서명을 출고장소에 잘못 넣은 값이었다 → 이천/청주로 수정.
 // 명칭 변수: {YYMMDD} = 출고일자 6자리(예 261216), {출고일자} = 8자리(예 20261216).
 // 이미 만들어진 출고조건 시트는 "자재관리 > 출고조건 교체(백업 후)" 메뉴로 이 값으로 바꾼다.
 // 이천 무상 출고명칭은 실제 ERP 내역 기준 '자재출고(무상)'(날짜 없음, 4단계 확정).
 // TODO(인터뷰): 용인 출고조건(명칭·출고장소)은 임시값 — 용인 운영 시작 전에 확정.
 const OUT_COND_SEED_ROWS = [
-  ['이천', '유상', '[SCR] 이천 하이닉스 유상 {YYMMDD}', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['이천', '무상', '자재출고(무상)', '', '고정:M14,M16', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['청주', '유상', '[SCR]청주 하이닉스 유상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
-  ['청주', '무상', '[SCR]청주 하이닉스 무상출고 {YYMMDD}', '', '고정:M11 S', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['이천', '유상', '[SCR] 이천 하이닉스 유상 {YYMMDD}', '', '고정:이천', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['이천', '무상', '자재출고(무상)', '', '고정:이천', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['청주', '유상', '[SCR]청주 하이닉스 유상출고 {YYMMDD}', '', '고정:청주', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
+  ['청주', '무상', '[SCR]청주 하이닉스 무상출고 {YYMMDD}', '', '고정:청주', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['용인', '유상', '[SCR] 용인 하이닉스 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S'],
   ['용인', '무상', '[SCR] 용인 하이닉스 무상 출고 件', '', '고정:TODO', 'A/S자재', 'SCRUBBER', '사이트창고', 'A/S']
 ];
@@ -252,10 +253,10 @@ function buildOutGroups_(site, rows, ctx) {
       return;
     }
     const paid = stripSpaces_(r.note).indexOf(OUT_FREE_NOTE_WORD) !== -1 || isEnvCollectEquipment_(eq) ? OUT_FREE : OUT_PAID;
-    // 하이닉스 6단계: 청주 출고 시트에 라인(M11/M15)이 들어가지만, 라인은 비고로 구분하기로 해 묶음 키에 넣지 않는다
-    // (5단계까지 라인 열은 늘 빈칸이었으므로 묶음·batchId가 지금과 같다).
-    const lineKey = '';
-    // 하이닉스 묶음 기준: 사이트 + 출고일자 + 유무상 + 비고(특이사항) + 키파운드리 여부.
+    // 청주: 출고 시트 '라인'(M11/M15)이 다르면 청구서를 나누고 명칭 끝에 (라인)을 붙인다. 이천 등은 라인을 쓰지 않는다.
+    // 라인이 빈 행은 lineKey ''(예전과 같은 묶음·batchId).
+    const lineKey = site === '청주' ? stripSpaces_(r.line).toUpperCase() : '';
+    // 하이닉스 묶음 기준: 사이트 + 출고일자 + 라인(청주) + 유무상 + 비고(특이사항) + 키파운드리 여부.
     // 비고가 다르면 청구서를 나눈다(ERP 비고가 품목별인지 건별인지 확인 전이라 안전하게 분리).
     const noteKey = String(r.note || '').trim().replace(/\s+/g, ' ');
     const kf = hasKeyFoundryWord_(r.note);
@@ -275,7 +276,7 @@ function buildOutGroups_(site, rows, ctx) {
     g.batchId = outBatchId_(site, g);
     g.added = !!registered[gk];
     const cond = ctx.conditions.find(c => c.site === site && c.paid === g.paid);
-    const line = g.lineKey ? ctx.lines.find(l => l.site === site && l.key === g.lineKey) : null;
+    const line = g.lineKey ? (ctx.lines || []).find(l => l.site === site && l.key === g.lineKey) : null;
     g.lineName = line && line.name ? line.name : g.rawLine;
     g.locationCode = line ? line.code : '';
     if (!cond) {
@@ -285,7 +286,7 @@ function buildOutGroups_(site, rows, ctx) {
     const loc = String(cond.location || '').trim();
     const fixed = loc.match(/^고정\s*[:：]\s*(.+)$/);
     if (fixed) {
-      // 쉼표가 있어도 쪼개지 않는다(예: 'M14,M16'이 ERP 부서명 하나).
+      // 쉼표가 있어도 쪼개지 않고 한 값으로 넘긴다.
       g.location = fixed[1].trim();
       if (g.location === 'TODO') {
         g.error = '출고조건 출고장소가 아직 TODO입니다(출고조건 시트에서 실제 값 입력)';
@@ -306,6 +307,7 @@ function buildOutGroups_(site, rows, ctx) {
       .replace(/\{라인\}/g, g.lineName)
       .replace(/\{출고일자\}/g, g.date.replace(/-/g, ''))
       .replace(/\{YYMMDD\}/g, g.date.replace(/-/g, '').slice(2));
+    if (g.lineKey) g.title += '(' + g.lineKey + ')';   // 예: [SCR]청주 하이닉스 유상출고 261222(M15)
     if (g.keyFoundry) g.title += OUT_KEY_FOUNDRY_TITLE_SUFFIX;
     // TODO(청주협의): ERP 출고 화면의 비고 입력. PC 프로그램(erp_auto)은 아직 출고 비고를 넣지 않는다 — 화면 구조
     //   확인 후 구현. 지금은 비고가 다르면 청구서만 나누고, 비고 값은 batch.note로 내려준다(PC는 무시).
@@ -462,6 +464,7 @@ function outPending_(p) {
 
   ready.sort((a, b) => (a.date + a.site + a.lineKey + a.paid + a.note < b.date + b.site + b.lineKey + b.paid + b.note ? -1 : 1));
   const batches = [];
+  const prepFails = [];
   ready.slice(0, OUT_PENDING_MAX_BATCHES).forEach(g => {
     try {
       const fileName = g.batchId + '.xlsx';
@@ -482,9 +485,38 @@ function outPending_(p) {
         file_b64: outXlsxBase64Cached_(g.batchId, g.items)
       });
     } catch (err) {
-      Logger.log(g.batchId + ' 출고 엑셀 준비 실패: ' + (err && err.message || err));
+      const msg = String(err && err.message || err);
+      Logger.log(g.batchId + ' 출고 엑셀 준비 실패: ' + msg);
+      prepFails.push({ g, msg });
     }
   });
+  // 엑셀 준비 실패: 그 묶음 행의 출고번호 열에 실패 표시(다음 조회 때 '실패…'는 다시 대상이 되어 재시도된다).
+  if (prepFails.length) {
+    const lock2 = scriptLock_();
+    lock2.waitLock(20000);
+    try {
+      const bySite = {};
+      prepFails.forEach(f => { (bySite[f.g.site] = bySite[f.g.site] || []).push(f); });
+      Object.keys(bySite).forEach(site => {
+        const data = readOutSheet_(site);
+        const byRow = {};
+        data.rows.forEach(r => { byRow[r.row] = r; });
+        const marks = {};
+        bySite[site].forEach(f => {
+          const v = (OUT_ST.FAIL_PREFIX + '엑셀 준비 실패 - ' + f.msg).slice(0, 500);
+          f.g.rows.forEach(r => {
+            const cur = byRow[r.row];
+            // 그 사이 행이 밀렸거나 다른 상태가 됐으면 건드리지 않는다.
+            if (!cur || outRowKey_(cur) !== outRowKey_(r) || !isOutTargetStatus_(cur.out) || cur.out === v) return;
+            marks[r.row] = v;
+          });
+        });
+        writeOutCells_(data.sheet, data.outCol, marks);
+      });
+    } finally {
+      lock2.releaseLock();
+    }
+  }
   if (batches.length) {
     Logger.log('출고 pending [' + (pc || '?') + ']: ' + batches.map(b => b.batch_id + ' ' + b.title).join(', ') +
       (ready.length > batches.length ? ' (남은 묶음 ' + (ready.length - batches.length) + ')' : ''));

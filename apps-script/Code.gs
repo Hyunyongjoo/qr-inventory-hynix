@@ -3040,8 +3040,8 @@ function shipPoRow_(site, row, qty, worker, userNote) {
     // Items 시트에서 삭제된 자재라도, 구매발주및입고 행에 남아있는 자재명/규격으로 출고 기록은 남긴다.
     item = { ItemID: itemId, ItemName: row['자재명'] || '', Spec: row['규격'] || '', Unit: '' };
   }
-  // 하이닉스 6단계: 출고 시트 라인 = 요청 행의 라인(청주 M11/M15). 청주는 라인을 출고 비고로 구분하므로,
-  // 출고 특이사항이 비어 있으면 라인 값을 비고에 넣는다(라인 목록에 있는 값일 때만).
+  // 하이닉스 6단계: 출고 시트 라인 = 요청 행의 라인(청주 M11/M15). 청주는 라인으로 ERP 출고 청구서를 나누고
+  // 명칭 끝에 (라인)을 붙인다(Out.gs buildOutGroups_). 출고 특이사항이 비어 있으면 예전처럼 라인 값을 비고에 넣는다(라인 목록에 있는 값일 때만).
   const line = String(row['라인'] || '').trim();
   const isSiteLine = (ZONES[site] || []).indexOf(line) !== -1;
   const baseNote = String(userNote || '').trim() || (isSiteLine ? line : '');
