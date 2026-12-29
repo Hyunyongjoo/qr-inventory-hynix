@@ -57,7 +57,8 @@ function setupSpreadsheet() {
     // 세트(묶음) 자재 구성표: 구매요청 화면에서 "*** 세트명"을 선택하면 이 시트에서
     // 세트명이 일치하는 행들을 찾아 구매발주및입고 시트에 구성 자재별로 나눠 등록한다.
     createSheetIfMissing_(ss, site + '_묶음자재', [
-      '세트명', '자재코드', 'F CODE', '품명', '규격', '수량'
+      '세트명', '자재코드', 'F CODE', '품명', '규격', '수량',
+      '구별', '구매리스트', '입고확인', '재고관리', '출고관리' // Y/N, 빈칸 = Y (Set.gs)
     ], []);
   });
 
@@ -81,7 +82,7 @@ function setupSpreadsheet() {
   });
 
   // 세트(묶음자재) 기능과 [사이트]_묶음자재 시트 구조는 그대로 둔다. 삼성용 세트 시드(TRITON 등)는 넣지 않는다.
-  // TODO(세트자재): 하이닉스 세트 자재 구성 목록을 받으면 [사이트]_묶음자재 / [사이트]_사용자재 시트에 직접 업로드한다.
+  // 세트 구성은 [사이트]_묶음자재 / [사이트]_사용자재 시트에 직접 업로드하고 "세트 구성 점검" 메뉴로 확인한다.
 
   // 구매유형 조건표 · 유형제안규칙 시트 (없거나 비어 있을 때만 채움)
   setupPurchaseTypeSheet();
@@ -707,6 +708,9 @@ function onOpen() {
     .addItem('출고 시작일 이전 행 수동등록 표시', 'markOutManualBeforeStartFromMenu')
     .addSeparator()
     .addItem('5단계 시트 반영(보충·출고구분 열, 보류 정리)', 'applyStage5SheetsFromMenu')
+    .addSeparator()
+    .addItem('묶음자재 열 추가(7단계)', 'addBundleFlagColumnsFromMenu')
+    .addItem('세트 구성 점검', 'auditBundlesFromMenu')
     .addToUi();
 }
 
@@ -1196,6 +1200,7 @@ function syncUsedMaterialsToItems_(ss, itemsSheet) {
     readAll_(usedSheet).forEach(r => {
       const code = String(r['자재코드'] || '').trim();
       if (!normalizeMaterialCode_(code)) { stat.skippedBlank++; return; }
+      if (isSetItemName_(r['품명'])) return; // 세트 줄(F코드)은 재고·QR 대상이 아니라 Items에 넣지 않는다
       const key = normalizeMaterialCode_(code);
       if (existing.has(key)) return;
 

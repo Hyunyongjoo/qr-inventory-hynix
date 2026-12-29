@@ -25,6 +25,8 @@
   const ROUTE_STOCK_REFILL = '재고보충';
   const ROUTE_CLEANING = '세정';
   const ROUTE_REPAIR = '수리';
+  // 세트 하위코드(입고 전용 행). 서버 Set.gs ROUTE_SUB_CODE와 같게.
+  const ROUTE_SUB_CODE = '하위코드';
   // 안전재고구매는 하이닉스에서 쓰지 않는다. 코드는 남겨 두고 버튼·필터만 끈다(true로 바꾸면 다시 보인다).
   const SAFETY_STOCK_ENABLED = false;
   // "건별 출고" 모드(출고 방식 선택 화면)를 쓰는 사이트. 삼성용에서는 기흥 전용이었다.
@@ -85,6 +87,10 @@
     transferListData: { incoming: [], approvedOutgoing: [], returnable: [] },
     inboundRows: [],
     inboundSummaryRows: [],
+    // 세트 묶음: 서버가 준 묶음별 정보({ 세트묶음키: { extras, error } }), 펼친 묶음, 처리 중인 묶음
+    inboundSetGroups: {},
+    inboundOpenSets: new Set(),
+    inboundSetBusy: new Set(),
     inboundFilter: null,
     inboundLineOrderFilter: null,
     inboundPurchaseReqFilter: null,
@@ -1260,6 +1266,7 @@
             <span class="primary">${escapeHtml(m.itemName)}</span>
             <span class="secondary">${m.isSet ? '세트' : escapeHtml(m.itemId)}${m.bqms ? ' · ' + escapeHtml(m.bqms) : ''}${m.spec ? ' · ' + escapeHtml(m.spec) : ''}</span>
             ${shortage}
+            ${m.isSet && !m.error ? setComponentsHtml_(m) : ''}
             ${reqText ? `<span class="secondary out-request-hint">${escapeHtml(reqText)}</span>` : ''}
           </div>
           <span class="po-status-tag ${ok ? 'po-status-done' : 'po-status-none'}">${stockText}</span>
@@ -1276,7 +1283,8 @@
       });
     });
     $$('.out-item-main', resultsEl).forEach((el) => {
-      el.addEventListener('click', () => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('.set-components')) return; // 구성 펼치기
         const i = Number(el.dataset.idx);
         const m = rows[i];
         if (!outRowAvailable_(m)) {
@@ -1853,6 +1861,20 @@
     }
   }
 
+  // 세트 구성 자재와 처리(구매 / ERP 자동 / 구매만 / 재고에서만). 구매·출고 세트 담기 공용.
+  function setComponentsHtml_(m) {
+    if (!m || !m.isSet) return '';
+    if (m.error) return `<span class="cart-error-msg">${escapeHtml(m.error)}</span>`;
+    const comps = m.components || [];
+    const counts = {};
+    comps.forEach((c) => { const t = c.tag || '일반'; counts[t] = (counts[t] || 0) + 1; });
+    return `
+      <details class="set-components">
+        <summary>구성 ${comps.length}종 (${Object.keys(counts).map((t) => `${escapeHtml(t)} ${counts[t]}`).join(' · ')})</summary>
+        ${comps.map((c) => `<div class="secondary">${escapeHtml(c.itemName)} (${escapeHtml(c.itemId)}) × ${Number(c.perSet).toLocaleString()}${c.kind ? ' · ' + escapeHtml(c.kind) : ''}${c.tag ? ` · <strong>${escapeHtml(c.tag)}</strong>` : ''}</div>`).join('')}
+      </details>`;
+  }
+
   function renderPurchaseSearchList(rows) {
     const resultsEl = $('#purchase-search-results');
     if (!rows.length) {
@@ -1868,6 +1890,7 @@
         <div class="row-main purchase-item-main" data-idx="${i}">
           <span class="primary">${escapeHtml(m.itemName)}</span>
           <span class="secondary">${escapeHtml(m.itemId)}${m.bqms ? ' · ' + escapeHtml(m.bqms) : ''}${m.spec ? ' · ' + escapeHtml(m.spec) : ''}${m.equipment ? ' · ' + escapeHtml(m.equipment) : ''}</span>
+          ${m.error ? `<span class="cart-error-msg">${escapeHtml(m.error)}</span>` : ''}
         </div>
         <button type="button" class="item-photo-btn" data-idx="${i}" title="사진 보기" aria-label="사진 보기">📷</button>
       </div>
@@ -1950,6 +1973,10 @@
       for (const el of $$('.bulk-qty-input')) {
         const idx = Number(el.dataset.idx);
         const qty = Number(el.value);
+        if (state.purchaseSearchRows[idx].error) {
+          toast(state.purchaseSearchRows[idx].error, 'error');
+          return;
+        }
         if (!qty || qty <= 0) {
           const m = state.purchaseSearchRows[idx];
           toast(`${m.itemName}의 수량을 입력하세요.`, 'error');
@@ -1966,6 +1993,8 @@
           bqms: m.bqms,
           itemName: m.itemName,
           spec: m.spec,
+          isSet: m.isSet,
+          components: m.components,
           quantity: qty
         });
       });
@@ -2021,6 +2050,8 @@
   }
 
   function selectPurchaseMaterial(material) {
+    if (material.error) { toast(material.error, 'error'); return; }
+    $('#purchase-item-components').innerHTML = setComponentsHtml_(material);
     state.currentPurchaseItem = material;
     $('#purchase-result-card').classList.remove('hidden');
     $('#purchase-item-code').textContent = material.itemId;
@@ -2056,6 +2087,8 @@
       bqms: m.bqms,
       itemName: m.itemName,
       spec: m.spec,
+      isSet: m.isSet,
+      components: m.components,
       quantity
     });
     renderPurchaseCart();
@@ -2086,6 +2119,7 @@
         <div class="row-main">
           <span class="primary">${escapeHtml(c.itemName)}${c.spec ? ' / ' + escapeHtml(c.spec) : ''}</span>
           <span class="secondary">${escapeHtml(c.itemId)}${c.bqms ? ' · ' + escapeHtml(c.bqms) : ''}</span>
+          ${setComponentsHtml_(c)}
         </div>
         <input type="number" class="input cart-qty-input" data-uid="${c.uid}" min="1" step="1" inputmode="numeric" value="${c.quantity}" aria-label="수량" />
         <button class="cart-delete-btn" data-uid="${c.uid}" aria-label="삭제">🗑️</button>
@@ -3554,7 +3588,7 @@
   const INBOUND_STOCK_ACTION_LABELS = { REFILL: '출고+보충', O: '출고만', X: '구매필요' };
   // 구매요청번호가 등록되어(구매완료 계열) 이후로 넘어간 상태에서는 판정 버튼을 모두 잠근다 —
   // 서버(updateStockUsage_)도 같은 목록으로 한 번 더 검증한다. 출고가 시작된 건(출고수량 > 0)도 잠근다.
-  const STOCK_USAGE_LOCKED_STATUSES = ['구매완료', '부분입고', '입고완료', '부분출고', '출고완료'];
+  const STOCK_USAGE_LOCKED_STATUSES = ['구매완료', '부분입고', '입고완료', '부분출고', '출고완료', '구매만완료'];
   // ERP 청구서가 등록된(대기/등록중/완료) 행은 판정을 바꾸지 않는다(서버 ERP_LOCKED_STATUSES).
   const ERP_LOCKED_STATUSES_VIEW = ['대기', '등록중', '완료'];
 
@@ -3676,7 +3710,7 @@
     const zones = (ZONES[state.site] || []).slice();
     const label = $('#inbound-zone-label');
     if (label) label.textContent = zones.length ? '라인 / 구분 (선택)' : '구분 (선택)';
-    zones.push(ROUTE_REPLENISH, ROUTE_STOCK_REFILL, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE);
+    zones.push(ROUTE_REPLENISH, ROUTE_STOCK_REFILL, ROUTE_CLEANING, ROUTE_REPAIR, SAFETY_SUPPLY_ZONE, ROUTE_SUB_CODE);
     if (SAFETY_STOCK_ENABLED && canManageInbound()) zones.push(SAFETY_STOCK_ZONE);
     const current = sel.value;
     sel.innerHTML = `<option value="">전체</option>` +
@@ -3751,6 +3785,7 @@
       const result = await Api.get('checkInbound', { site: state.site, name, startDate, endDate, zone, materialQuery });
       state.inboundRows = result.detail || [];
       state.inboundSummaryRows = result.summary || [];
+      state.inboundSetGroups = result.setGroups || {};
       renderInboundView();
     } catch (err) {
       state.inboundRows = [];
@@ -3892,8 +3927,9 @@
       return;
     }
 
-    listEl.innerHTML = filterBannerHtml + rows.map((r) => renderInboundCard(r)).join('');
+    listEl.innerHTML = filterBannerHtml + renderInboundCards_(rows);
     bindInboundCardActions(listEl);
+    bindInboundSetActions(listEl);
     bindInboundLineFilterClear();
   }
 
@@ -3948,7 +3984,7 @@
                   ? `<button type="button" class="inbound-line-link" data-purchase-req-no="${escapeHtml(r.purchaseReqNo)}">${escapeHtml(r.purchaseReqNo)}</button>`
                   : '-'}</td>
                 <td>${escapeHtml(r.itemId)}</td>
-                <td>${escapeHtml(r.itemName)}</td>
+                <td>${escapeHtml(r.itemName)}${r.setTag ? ` <span class="bto-tag">${escapeHtml(r.setTag)}</span>` : ''}</td>
                 <td>${escapeHtml(r.spec)}</td>
                 <td>${Number(r.requestedQty || 0).toLocaleString()}</td>
                 <td>${escapeHtml(r.note1)}</td>
@@ -3976,9 +4012,124 @@
     $$('.inbound-qty-edit-btn', container).forEach((btn) => btn.addEventListener('click', onInboundQtyEditClick));
   }
 
+  // ---- 세트 묶음 ----
+  // 같은 세트에서 나온 행은 처음 나온 자리에 한 묶음으로 모은다(접으면 요약만). 판정·출고·취소 버튼은 세트 전체에 적용된다.
+  function renderInboundCards_(rows) {
+    const done = new Set();
+    return rows.map((r) => {
+      if (!r.setKey) return renderInboundCard(r);
+      if (done.has(r.setKey)) return '';
+      done.add(r.setKey);
+      return renderInboundSet_(r.setKey, rows.filter((x) => x.setKey === r.setKey));
+    }).join('');
+  }
+
+  // 버튼을 켤지는 화면 필터와 관계없이 조회된 세트 행 전체로 판단한다(최종 검증은 서버).
+  function inboundSetState_(key) {
+    const rows = state.inboundRows.filter((r) => r.setKey === key);
+    const info = state.inboundSetGroups[key] || { extras: [], error: '' };
+    const extras = (info.extras || []).filter((x) => x.remaining > 0);
+    const replenish = rows.some((r) => r.route === ROUTE_REPLENISH);
+    const busy = state.inboundSetBusy.has(key) || rows.some((r) => inboundSavingRows.has(r.rowIndex));
+    const locked = busy || rows.some((r) => (Number(r.shippedQty) || 0) > 0 || !!r.collectNo ||
+      STOCK_USAGE_LOCKED_STATUSES.indexOf(r.status) !== -1 ||
+      ERP_LOCKED_STATUSES_VIEW.indexOf(String(r.erpStatus || '').trim()) !== -1);
+    const short = replenish ? [] : rows
+      .filter((r) => r.shipManaged && !r.stockExempt && (Number(r.stockQty) || 0) < (Number(r.requestedQty) || 0))
+      .map((r) => `${r.itemName} ${r.stockQty}/${r.requestedQty}`)
+      .concat(extras.filter((x) => x.stockManaged && (Number(x.stock) || 0) < x.remaining).map((x) => `${x.itemName} ${x.stock}/${x.remaining}`));
+    const shipRows = rows.filter((r) => r.shipManaged && !r.buyOnly && !r.outboundDone);
+    const canShip = !replenish && !busy && !info.error && (shipRows.length > 0 || extras.length > 0) &&
+      shipRows.every((r) => shippableOf_(r) >= (Number(r.requestedQty) || 0) - (Number(r.shippedQty) || 0));
+    return { rows, info, extras, replenish, busy, locked, short, canShip };
+  }
+
+  function renderInboundSet_(key, visible) {
+    const s = inboundSetState_(key);
+    const first = visible[0];
+    const counts = {};
+    s.rows.forEach((r) => { const t = inboundStatusText_(r); counts[t] = (counts[t] || 0) + 1; });
+    const statusText = Object.keys(counts).map((t) => `${t} ${counts[t]}`).join(' · ');
+    const allOf = (fn) => s.rows.length > 0 && s.rows.every(fn);
+    const btn = (value, label, disabled) =>
+      `<button type="button" class="btn btn-small btn-secondary inbound-set-judge-btn" data-set-key="${escapeHtml(key)}" data-value="${value}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+    let buttons = '';
+    if (canManageInbound()) {
+      const isO = allOf((r) => String(r.stockUse).toUpperCase() === 'O');
+      const cannotStock = s.locked || s.short.length > 0 || !!s.info.error;
+      buttons = s.replenish
+        ? btn('O', '구매 안 함', s.locked || isO) + btn('X', '구매필요', s.locked)
+        : btn('REFILL', '출고+보충', cannotStock) + btn('O', '출고만', cannotStock || isO) + btn('X', '구매필요', s.locked) +
+          `<button type="button" class="btn btn-small btn-primary inbound-set-ship-btn" data-set-key="${escapeHtml(key)}" ${s.canShip ? '' : 'disabled'}>세트 출고</button>`;
+    }
+    if (!s.busy && allOf(canCancelInbound)) {
+      buttons += `<button type="button" class="btn btn-small btn-danger inbound-set-cancel-btn" data-set-key="${escapeHtml(key)}">세트 취소</button>`;
+    }
+    const extrasText = (s.info.extras || []).map((x) =>
+      `${x.itemName}(${x.itemId}) ${x.need}개 · ${x.stockManaged ? `현재고 ${x.stock}` : '재고 제외'}${x.shipped ? ` · 출고 ${x.shipped}` : ''}`).join(', ');
+    return `
+      <div class="inbound-set${state.inboundOpenSets.has(key) ? ' is-open' : ''}" data-set-key="${escapeHtml(key)}">
+        <button type="button" class="inbound-set-head" data-set-key="${escapeHtml(key)}">
+          <span class="primary">${escapeHtml(first.setName)} × ${Number(first.setQty).toLocaleString()}</span>
+          <span class="secondary">${escapeHtml(first.lineOrderNo)}${first.requester ? ' · ' + escapeHtml(first.requester) : ''} · 구성 ${s.rows.length}행</span>
+          <span class="secondary">${escapeHtml(statusText)}</span>
+        </button>
+        ${extrasText ? `<div class="inbound-edit-hint muted">재고에서만 출고(구매 없음): ${escapeHtml(extrasText)}</div>` : ''}
+        ${s.info.error ? `<div class="inbound-card-note">${escapeHtml(s.info.error)}</div>` : ''}
+        ${s.short.length && !s.locked ? `<div class="inbound-edit-hint muted">재고 부족(현재고/필요): ${escapeHtml(s.short.join(', '))}</div>` : ''}
+        ${buttons ? `<div class="inbound-card-actions inbound-card-actions-row2">${buttons}</div>` : ''}
+        <div class="inbound-set-rows">${visible.map((r) => renderInboundCard(r)).join('')}</div>
+      </div>
+    `;
+  }
+
+  function bindInboundSetActions(container) {
+    $$('.inbound-set-head', container).forEach((el) => el.addEventListener('click', () => {
+      const key = el.dataset.setKey;
+      if (!state.inboundOpenSets.delete(key)) state.inboundOpenSets.add(key);
+      el.parentElement.classList.toggle('is-open', state.inboundOpenSets.has(key));
+    }));
+    $$('.inbound-set-judge-btn', container).forEach((el) => el.addEventListener('click', () => {
+      const s = inboundSetState_(el.dataset.setKey);
+      const value = el.dataset.value;
+      const label = s.replenish && value === 'O' ? '구매 안 함' : INBOUND_STOCK_ACTION_LABELS[value];
+      runInboundSetAction_(el.dataset.setKey, 'setJudge', { value }, `세트 전체 ${s.rows.length}행: ${label} 처리할까요?`, `세트 ${label} 처리되었습니다.`);
+    }));
+    $$('.inbound-set-ship-btn', container).forEach((el) => el.addEventListener('click', () => {
+      const s = inboundSetState_(el.dataset.setKey);
+      const extra = s.extras.length ? `\n재고에서만 나가는 자재: ${s.extras.map((x) => `${x.itemName} ${x.remaining}개`).join(', ')}` : '';
+      runInboundSetAction_(el.dataset.setKey, 'setShip', {}, `세트의 남은 자재를 모두 출고할까요?${extra}`, '세트 출고 처리되었습니다.');
+    }));
+    $$('.inbound-set-cancel-btn', container).forEach((el) => el.addEventListener('click', () => {
+      runInboundSetAction_(el.dataset.setKey, 'setCancel', {}, '세트 요청 전체를 취소할까요?', '세트 요청이 취소되었습니다.');
+    }));
+  }
+
+  // 세트는 여러 행이 함께 바뀌므로 미리 바꿔 보여 주지 않고, 서버 처리가 끝난 뒤 목록을 다시 읽는다.
+  async function runInboundSetAction_(key, action, extra, question, doneText) {
+    if (state.inboundSetBusy.has(key)) return;
+    const row = state.inboundRows.find((r) => r.setKey === key);
+    if (!row || !confirm(`${row.setName} × ${row.setQty}\n${question}`)) return;
+    state.inboundSetBusy.add(key);
+    renderInboundList();
+    toast('세트 처리 중입니다...', '');
+    try {
+      await Api.post(action, Object.assign({ site: state.site, pin: state.user.pin, setKey: key }, extra));
+      toast(doneText, 'success');
+    } catch (err) {
+      toast(err.message || '세트 처리 중 오류가 발생했습니다.', 'error');
+    } finally {
+      state.inboundSetBusy.delete(key);
+      await fetchInboundRows();
+    }
+  }
+
   // 카드 상단 표시: KEY-FOUNDRY / 재고 전환됨(3단계 데이터) / [출고+보충] 안내.
   function inboundTagsHtml_(r) {
     const parts = [];
+    if (r.setKind) parts.push(`<span class="bto-tag">${escapeHtml(r.setKind)}</span>`);
+    if (r.setTag) parts.push(`<span class="bto-tag bto-waiting">${escapeHtml(r.setTag)}</span>`);
+    if (r.receiveOnly && r.status === '구매대기') parts.push(`<span class="bto-tag">구매코드 ${escapeHtml(r.setLink)} ERP 등록 대기</span>`);
     if (r.refill && r.status !== '취소') parts.push('<span class="bto-tag">출고+보충 · 입고분은 재고로</span>');
     if (r.stockRefill) parts.push('<span class="bto-tag">재고보충 · 출고 대상 아님</span>');
     if (r.converted) parts.push(`<span class="bto-tag bto-converted">재고 전환됨${r.convertInfo ? ' · ' + escapeHtml(r.convertInfo) : ''}</span>`);
@@ -3992,6 +4143,7 @@
 
   // 라인담당자/작업자: 본인이 신청했고 아직 입고 요청(판정 전)·취합대기 상태인 건만 취소할 수 있다.
   // 관리자/자재담당자: 입고 요청/취합대기/구매대기/출고 가능 건까지 취소할 수 있고, 구매완료 이후·출고가 시작된 건은 취소할 수 없다.
+  // 세트 행은 [세트 취소]에서도 이 조건을 쓴다. 하위코드는 카드에서 따로 취소하지 않는다(구매코드와 함께).
   function canCancelInbound(r) {
     if ((Number(r.shippedQty) || 0) > 0) return false;
     if (canManageInbound()) {
@@ -4004,6 +4156,7 @@
   // "수량 변경" 버튼: 아직 구매요청번호가 등록되지 않은(입고 요청/구매대기/취합대기) 요청에만 표시하고,
   // 신청자 본인 또는 자재담당자/관리자에게만 보여준다. 출고가 시작된 건(출고+보충)은 바꾸지 않는다.
   function canEditRequestedQty(r) {
+    if (r.setLink) return false; // 세트 구매코드·하위코드는 수량을 따로 바꾸지 않는다
     if (r.status !== '재고확인중' && r.status !== '구매대기' && r.status !== ENV_COLLECT_WAITING) return false;
     if ((Number(r.shippedQty) || 0) > 0) return false;
     const isOwner = !!(state.user && r.requester && String(state.user.name).trim() === String(r.requester).trim());
@@ -4039,8 +4192,8 @@
     // 입고 버튼은 구매완료(구매요청번호 등록) 상태 중 구매완료/부분입고일 때만 활성화한다.
     // 단, 안전재고 건은 구매요청번호 없이(구매대기 상태) 바로 입고하므로, 잔여수량이 남아 있으면 활성화한다.
     // 백그라운드 저장 중인 카드는 입고/출고/수정을 모두 잠근다(inboundSavingRows 참고).
-    const isSaving = inboundSavingRows.has(r.rowIndex);
-    const canReceive = !isSaving && (isSafetyStock
+    const isSaving = inboundSavingRows.has(r.rowIndex) || (!!r.setKey && state.inboundSetBusy.has(r.setKey));
+    const canReceive = !isSaving && !r.buyOnly && (isSafetyStock
       ? (r.requestedQty - r.cumulativeQty) > 0 && !r.outboundDone
       : (r.status === '구매완료' || r.status === '부분입고'));
     // [출고]: 출고 가능(O)·출고+보충 건은 재고로(요청수량까지), 구매필요 건은 입고된 수량까지 요청자에게 출고한다.
@@ -4069,7 +4222,7 @@
     const stockShort = !(r.stockExempt || isEnvSafetyCode_(r.itemId)) && (Number(r.stockQty) || 0) < (Number(r.requestedQty) || 0);
     let stockButtonsHtml = '';
     let stockHintHtml = '';
-    if (canManageInbound() && !isStockRefill && !isSafetyStock) {
+    if (canManageInbound() && !isStockRefill && !isSafetyStock && !r.receiveOnly) {
       const btn = (value, label, selected, disabled) =>
         `<button type="button" class="btn btn-small btn-secondary inbound-stock-btn${selected ? ' is-selected' : ''}" data-row-index="${r.rowIndex}" data-value="${value}" ${disabled ? 'disabled' : ''}>${label}${selected ? ' ✓' : ''}</button>`;
       if (isReplenish) {
@@ -4096,7 +4249,7 @@
       ${isEditableStatus ? `<button type="button" class="btn btn-small btn-secondary inbound-edit-btn" data-row-index="${r.rowIndex}" ${canEdit ? '' : 'disabled'} title="${isEditableToday ? '' : '당일 건만 수정 가능합니다'}">수정</button>` : ''}
     ` : '';
 
-    const cancelHtml = canCancelInbound(r)
+    const cancelHtml = canCancelInbound(r) && !r.receiveOnly
       ? `<button type="button" class="btn btn-small inbound-cancel-btn btn-danger" data-row-index="${r.rowIndex}">취소</button>`
       : '';
 
@@ -4158,14 +4311,14 @@
     const original = state.inboundRows.find((r) => r.rowIndex === rowIndex);
     if (!original) return;
     const label = original.replenish && value === 'O' ? '구매 안 함' : (INBOUND_STOCK_ACTION_LABELS[value] || value);
-    if (value === 'X' && !original.replenish) {
+    if (value === 'X' && !original.replenish && !original.setLink) {
       openPurchaseNeededModal_(original);
       return;
     }
     const desc = value === 'REFILL'
       ? '재고로 출고하고, 같은 수량을 구매해 재고를 채웁니다.'
       : (value === 'O' && !original.replenish ? '재고로 출고하고 끝납니다(구매 없음).' : '');
-    if (!confirm(`${original.itemName} ${Number(original.requestedQty).toLocaleString()}개\n${label}(으)로 처리하시겠습니까?${desc ? '\n' + desc : ''}`)) return;
+    if (!confirm(`${original.itemName} ${Number(original.requestedQty).toLocaleString()}개\n${label}(으)로 처리하시겠습니까?${desc ? '\n' + desc : ''}${original.setLink ? '\n딸린 하위코드도 함께 처리됩니다.' : ''}`)) return;
     submitStockUsage_(original, value, 0, label);
   }
 
@@ -4212,7 +4365,7 @@
       if (updatedRow && updatedRow.extraKept) parts.push(`이미 구매가 진행된 추가 구매 ${updatedRow.extraKept}건은 그대로 두었습니다.`);
       toast(parts.join(' '), 'success');
       updateInboundRowInPlace(updatedRow);
-      if (updatedRow && (updatedRow.extraCreated || updatedRow.extraCancelled)) fetchInboundRows();
+      if (updatedRow && (updatedRow.extraCreated || updatedRow.extraCancelled || updatedRow.linkedCount)) fetchInboundRows();
     } catch (err) {
       updateInboundRowInPlace(original);
       toast(err.message || '처리 중 오류가 발생했습니다.', 'error');
@@ -4296,6 +4449,11 @@
     const idx = state.inboundRows.findIndex((r) => r.rowIndex === updatedRow.rowIndex);
     if (idx !== -1) state.inboundRows[idx] = updatedRow;
     renderInboundSummary();
+    // 세트 행은 묶음 머리(상태 요약·버튼)도 바뀌므로 목록을 다시 그린다(펼침 상태는 유지됨).
+    if (updatedRow.setKey) {
+      renderInboundList();
+      return;
+    }
 
     const listEl = $('#inbound-list');
     const cardEl = listEl.querySelector(`.inbound-card[data-row-index="${updatedRow.rowIndex}"]`);
@@ -4595,16 +4753,16 @@
   // 불러와 실제 상태로 되돌린다.
   async function onInboundCancelClick(e) {
     const rowIndex = Number(e.currentTarget.dataset.rowIndex);
-    if (!confirm('구매 요청을 취소하시겠습니까?')) return;
-
     const original = state.inboundRows.find((r) => r.rowIndex === rowIndex);
     if (!original) return;
+    if (!confirm(`구매 요청을 취소하시겠습니까?${original.setLink ? '\n딸린 하위코드도 함께 취소됩니다.' : ''}`)) return;
 
     removeInboundRowFromView_(rowIndex);
 
     try {
-      await Api.post('cancelPurchase', { site: state.site, rowIndex, pin: state.user.pin });
+      const result = await Api.post('cancelPurchase', { site: state.site, rowIndex, pin: state.user.pin });
       toast('구매 요청이 취소되었습니다.', 'success');
+      if (result && result.linkedCount) await fetchInboundRows();
     } catch (err) {
       toast(err.message || '취소 처리 중 오류가 발생했습니다.', 'error');
       await fetchInboundRows();

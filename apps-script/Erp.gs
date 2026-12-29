@@ -599,6 +599,8 @@ function routeFromValue_(v) {
   if (z === ruleNorm_(ROUTE_STOCK_REFILL)) return ROUTE_STOCK_REFILL;
   if (z === ruleNorm_(ROUTE_CLEANING)) return ROUTE_CLEANING;
   if (z === ruleNorm_(ROUTE_REPAIR)) return ROUTE_REPAIR;
+  // 세트 하위코드(입고 전용 행, Set.gs). 직접출고 보충분도 구분 표시는 '하위코드'이고 isReplenishRow_로 가른다.
+  if (z === ruleNorm_(ROUTE_SUB_CODE) || z === ruleNorm_(ROUTE_SUB_CODE_REPLENISH)) return ROUTE_SUB_CODE;
   // 구매 후 출고(3단계, 5단계에서 기능은 없앰 — 기존 행 표시용): Code.gs ROUTE_BUY_THEN_OUT
   if (z === ruleNorm_(ROUTE_BUY_THEN_OUT)) return ROUTE_BUY_THEN_OUT;
   return '';
@@ -606,7 +608,8 @@ function routeFromValue_(v) {
 
 // 요청 없이 출고 화면에서 출고할 때 자동으로 만든 직접출고 구매 행인지(구매경로 = 직접출고 또는 예전 값 출고보충).
 function isReplenishRow_(r) {
-  return purchaseRouteOf_(r) === ROUTE_REPLENISH;
+  return purchaseRouteOf_(r) === ROUTE_REPLENISH ||
+    ruleNorm_(r[PURCHASE_ROUTE_COLUMN]) === ruleNorm_(ROUTE_SUB_CODE_REPLENISH);
 }
 
 // 특이사항 단어 일치. 영문/숫자만으로 된 값(WI, WO 등)은 단어 단위로만 본다(WIRE, TWO 제외).
@@ -1233,7 +1236,8 @@ function hasUrgentNote_(r) {
 
 // 청구서 관리 대상: 입고확인에서 구매필요(X)로 확정됐고 아직 구매요청번호가 없는 건(=구매 다운로드 대상과 동일).
 function isErpCandidateRow_(r) {
-  return computeInboundStatus_(r).status === '구매대기';
+  // 세트 하위코드(입고 전용)는 ERP가 구매코드에 자동으로 붙이므로 우리가 올리지 않는다(이중 구매 방지).
+  return !isReceiveOnlyRow_(r) && computeInboundStatus_(r).status === '구매대기';
 }
 
 const ERP_NO_LINE_MESSAGE = '라인 값이 없는 행(라인분리 유형) - 라인 열을 채운 뒤 다시 등록하세요';
@@ -1745,6 +1749,7 @@ function erpSetPurchaseNo_(body) {
     });
     writeErpUpdates_(sheet, heads, updates);
     writePurchaseReqNo_(sheet, heads, numberRows, number);
+    copySubCodePurchaseNosSafe_(site);
     return { site, batchId, purchaseNo: number, count: numberRows.length, conflicts };
   } finally {
     lock.releaseLock();
@@ -2304,6 +2309,7 @@ function markErpBatch_(site, batchId, status, erpTitle, message, erpNumber) {
     });
     writeErpUpdates_(sheet, heads, updates);
     writePurchaseReqNo_(sheet, heads, numberRows, number);
+    if (numberRows.length) copySubCodePurchaseNosSafe_(site);
     refreshErpFlags_(site, rows);
     return { matched, numbered: numberRows.length, conflicts };
   } finally {
